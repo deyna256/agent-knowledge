@@ -1,0 +1,18 @@
+services:
+  knowledge:
+    image: agent-knowledge:local
+    build: .
+    ports:
+      - "127.0.0.1:${AK_PORT:-8765}:8765"
+    environment:
+      AK_MAX_CONCURRENT_FILES: ${AK_MAX_CONCURRENT_FILES:-1}
+      AK_DATABASE_URL: ${AK_DATABASE_URL:?Set the external database URL in .env}
+      AK_CHUNK_INDEX_URL: ${AK_CHUNK_INDEX_URL:?Set the chunk index URL in .env}
+      AK_GRAPH_INDEX_URL: ${AK_GRAPH_INDEX_URL:?Set the graph index URL in .env}
+      AK_CHUNK_INDEX_TOKEN: ${AK_CHUNK_INDEX_TOKEN:-}
+      AK_GRAPH_INDEX_TOKEN: ${AK_GRAPH_INDEX_TOKEN:-}
+      AK_SOURCE_ORIGIN: ${AK_SOURCE_ORIGIN:-}
+    mem_limit: 768m
+    memswap_limit: 768m
+    volumes:
+      - ./sources:/sources:ro
