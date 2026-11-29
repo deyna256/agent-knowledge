@@ -1,0 +1,2 @@
+# The extraction prompt is compared byte-for-byte against captured model requests.
+api/src/bin/graph/prompt.txt text eol=lf whitespace=-blank-at-eol
