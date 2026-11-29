@@ -2,6 +2,9 @@
 
 Index Markdown once. An agent can explore a knowledge graph, open the passage supporting a relationship, or search the text directly. The calling application owns originals, revisions and permissions.
 
+Released API images use the version tag `ghcr.io/deyna256/agent-knowledge:<version>`
+(Linux/amd64). Each release includes its exact pull command. [GitHub Releases](https://github.com/deyna256/agent-knowledge/releases)
+
 ## Run the API
 
 The Rust server exposes HTTP and MCP from one binary. Supply a SQLite or PostgreSQL catalog and two index endpoints reachable from the container. The database user needs permission to create the catalog tables on first start. Each index endpoint implements the [HTTP contract below](#private-index-api). An existing deployment of a search engine can be connected by implementing that contract.

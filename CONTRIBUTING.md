@@ -64,10 +64,30 @@ uv run towncrier create 42.fixed.md --content 'Keep citations scoped to the sele
 Without an issue, use `+<name>.<type>.md`. Tests and internal refactoring need no fragment.
 Use `just changelog` to preview the next entry.
 
-For a release, align the versions in [Cargo.toml](api/Cargo.toml),
-[pyproject.toml](pyproject.toml) and [OpenAPI](api/openapi.json); refresh the lockfiles.
-Run the checks, preview the notes and run `just release-notes` to update
-[CHANGELOG.md](CHANGELOG.md). Review the generated notes before tagging a release.
-CI builds and tests the project. When redistributing the graph binary, include the
-[Microsoft license for its embedded prompt](api/src/bin/graph/MICROSOFT-LICENSE).
-Publishing artifacts is a separate maintainer action.
+To publish the API image and a GitHub Release:
+
+1. On `main`, align the version in [Cargo.toml](api/Cargo.toml), [pyproject.toml](pyproject.toml)
+   and [OpenAPI](api/openapi.json). Refresh the lockfiles if the version changed. Run
+   `just changelog` to preview the notes and `just release-notes` to write them to
+   [CHANGELOG.md](CHANGELOG.md). Commit the release preparation and push it to `main`.
+2. Tag that commit and push the tag. For version `0.1.0`:
+
+   ```sh
+   git tag v0.1.0
+   git push origin v0.1.0
+   ```
+
+3. The [release workflow](.github/workflows/release.yml) runs CI on the tagged commit,
+   pushes the Linux/amd64 API image to `ghcr.io/deyna256/agent-knowledge:0.1.0` and
+   publishes the matching changelog entry and pull command on GitHub Releases. A
+   prerelease tag such as `v1.0.0-rc.1` is marked as a prerelease. If a run is
+   interrupted, re-run the failed jobs on the same tag. An existing image from that
+   commit is reused.
+
+The workflow authenticates with GitHub's built-in token. For anonymous pulls, set the
+container package visibility to **Public** in its GitHub package settings after the first
+push. If a package was created manually, grant the repository Actions write access to it.
+[GitHub Container registry documentation](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
+
+The Dockerfile packages the API. The index workers run separately. Include the
+[Microsoft license](api/src/bin/graph/MICROSOFT-LICENSE) when distributing the graph binary.

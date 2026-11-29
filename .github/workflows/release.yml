@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    if: github.event.created && !github.event.deleted
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      packages: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the version and prepare release notes
+        run: |
+          python3 - <<'PY'
+          import json, os, re, tomllib
+          from pathlib import Path
+
+          version = tomllib.loads(Path("api/Cargo.toml").read_text())["package"]["version"]
+          project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
+          api_version = json.loads(Path("api/openapi.json").read_text())["info"]["version"]
+          if not (version == project["version"] == api_version and os.environ["TAG"] == f"v{version}"):
+              raise SystemExit("The Git tag must match the Cargo, Python and OpenAPI versions.")
+
+          changelog = Path("CHANGELOG.md").read_text()
+          # Towncrier uses uv's normalized version (for example 1.0.0rc1).
+          packages = tomllib.loads(Path("uv.lock").read_text())["package"]
+          notes_version = next(p["version"] for p in packages if p["name"] == project["name"])
+          heading = re.search(rf"^## \[{re.escape(notes_version)}\] - .+$", changelog, re.M)
+          if not heading:
+              raise SystemExit("Run just release-notes and commit CHANGELOG.md before tagging.")
+          notes = changelog[heading.end():].split("\n## ", 1)[0].strip()
+          if not notes:
+              raise SystemExit("The changelog entry is empty.")
+          image = f"ghcr.io/{os.environ['GITHUB_REPOSITORY'].lower()}:{version}"
+          Path(os.environ["RUNNER_TEMP"], "release.md").write_text(
+              f"{notes}\n\n```sh\ndocker pull {image}\n```\n"
+          )
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              print(f"IMAGE={image}", file=env)
+          PY
+
+      - name: Publish the versioned API image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if docker pull "$IMAGE" 2>"$RUNNER_TEMP/pull.log"; then
+            revision=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE")
+            if [[ "$revision" != "$GITHUB_SHA" ]]; then
+              echo "::error::The image tag already belongs to a different revision."
+              exit 1
+            fi
+            exit 0
+          fi
+          # GHCR can also deny a pull before the first package is created.
+          if ! grep -Eiq 'manifest unknown|name unknown|not found|denied' "$RUNNER_TEMP/pull.log"; then
+            cat "$RUNNER_TEMP/pull.log" >&2
+            exit 1
+          fi
+          docker build --platform linux/amd64 \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=${TAG#v}" \
+            --tag "$IMAGE" .
+          docker push "$IMAGE"
+
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          flags=(--notes-file "$RUNNER_TEMP/release.md")
+          if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
+            if [[ "$draft" == true ]]; then gh release edit "$TAG" --draft=false "${flags[@]}"; fi
+          else
+            gh release create "$TAG" --verify-tag --title "$TAG" "${flags[@]}"
+          fi
