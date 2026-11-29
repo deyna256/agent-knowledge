@@ -1,0 +1,92 @@
+# Agent Knowledge Base
+
+Index Markdown once. An agent can explore a knowledge graph, open the passage supporting a relationship, or search the text directly. The calling application owns originals, revisions and permissions.
+
+## Run the API
+
+The Rust server exposes HTTP and MCP from one binary. Supply a SQLite or PostgreSQL catalog and two index endpoints reachable from the container. The database user needs permission to create the catalog tables on first start. Each index endpoint implements the [HTTP contract below](#private-index-api). An existing deployment of a search engine can be connected by implementing that contract.
+
+| API environment variable | Value |
+|---|---|
+| `AK_DATABASE_URL` | SQLite or PostgreSQL URL. Existing SQLAlchemy URLs are accepted, e.g. `postgresql+psycopg://user:password@db:5432/knowledge` |
+| `AK_CHUNK_INDEX_URL` | Base HTTP(S) URL of the passage index |
+| `AK_GRAPH_INDEX_URL` | Base HTTP(S) URL of the graph index |
+| `AK_CHUNK_INDEX_TOKEN`, `AK_GRAPH_INDEX_TOKEN` | Optional bearer credentials, scoped to each endpoint |
+| `AK_MAX_CONCURRENT_FILES` | Maximum distinct files indexed at once (positive integer, default 1) |
+| `AK_SOURCE_ORIGIN` | Optional trusted origin for remote Markdown |
+
+```sh
+cp -n .env.example .env
+# Set the three connection URLs in .env.
+mkdir -p sources
+printf '# Optics\n\nA prism separates light into its component colours.\n' > sources/optics.md
+docker compose up --build -d
+```
+
+Compose serves HTTP and MCP on `127.0.0.1:8765`. Set `AK_PORT` to change the host port.
+The image contains the API. The chunk and graph indexes run separately. Mount local Markdown under
+`sources/` or configure a trusted HTTP origin. One API process owns each catalog.
+
+```sh
+digest=$(sha256sum sources/optics.md | cut -d' ' -f1)
+curl -sS -X PUT http://localhost:8765/materials/optics/index \
+  --json "{\"sha256\":\"$digest\",\"source_ref\":\"optics.md\"}"
+curl -sS http://localhost:8765/index/status --json '{"scope":["optics"]}'
+```
+
+When the status is `ready`, connect an MCP client to `http://localhost:8765/mcp` with the trusted header `X-Material-IDs: ["optics"]`. Call `graph({"scope":["optics"]})` to browse entities and edges, or `chunks({"scope":["optics"],"query":"prism"})` for passages. To open a citation pass one material ID in `scope` and its returned `fragment` and `sha256`. Both tools return statuses, source references and a pagination cursor.
+
+## Reuse an index
+
+Send `GET /index/status/{sha256}` with the lowercase SHA-256 of the exact Markdown bytes.
+The response contains one field, for example `{"status":"ready"}`. Possible values are
+`missing`, `processing`, `ready` and `error`. The lookup reads the catalog and requires no file.
+A browser can compute the digest and ask its application's backend to perform the lookup.
+
+For on-demand indexing, keep the Markdown in your application until a feature needs it. Use
+the PUT above to bind a material ID and start or reuse a job. Concurrent requests for the
+same digest share the job (`202`). A ready duplicate returns `200` without reading the source.
+Reusing an ID for different bytes returns `409`. Remove its old binding with
+`DELETE /materials/{id}/index`. Removing the last binding releases both indexes.
+
+## Run the supplied indexes
+
+These commands run on the operator's machines from a source checkout. Bind to a private interface or put the endpoints behind an authenticated proxy. Each server accepts an optional `AK_INDEX_TOKEN` matching its bearer token in the API configuration.
+
+**Chunk service.** On Linux x86-64 with AVX2, set `AK_INDEX_DIR` to a persistent directory. The service stores its Tantivy index under `$AK_INDEX_DIR/tantivy`. Optionally set `AK_MODEL_DIR` for the downloaded mMARCO weights. BM25 selects candidates and mMARCO reranks the first 16, reading embedding rows on demand.
+
+```sh
+uv run --locked --extra chunks uvicorn agent_knowledge_base.index_service:create_chunks_app --factory --host 0.0.0.0 --port 8767
+```
+
+**Graph service.** Set `AK_GRAPH_DATABASE_URL` for graph facts, and `AK_LLM_BASE_URL`, `AK_LLM_MODEL`, `AK_LLM_API_KEY` for an OpenAI-compatible model. The Rust worker uses the Microsoft GraphRAG 3.3.0 extraction prompt and tuple format to extract facts over section-bounded windows of about 900 tokens with up to eight requests in flight per file. Queries read stored facts. When redistributing the graph binary, include the license for its embedded prompt. [Upstream prompt](https://github.com/microsoft/graphrag/blob/v3.3.0/packages/graphrag/graphrag/prompts/index/extract_graph.py) · [Microsoft license](api/src/bin/graph/MICROSOFT-LICENSE)
+
+```sh
+just graph
+```
+
+The chunk worker downloads its pinned model on first start. The graph worker includes its token
+vocabulary and binds to `127.0.0.1:8768`. Set `AK_HOST` and `AK_PORT` in its environment to override.
+Set `AK_MAX_CONCURRENT_FILES` on both the API and graph worker to allow more than one active file.
+Tantivy uses a single writer. Use a disk-backed `TMPDIR` for staged fragments and facts.
+
+**Migrating a prototype deployment.** Stop the old writers and reuse the catalog, graph facts
+database, chunk index directory and endpoint URLs. For SQLite, keep the existing file on a writable
+mount at the configured path (for example `sqlite:////data/catalog.sqlite`). Ready citations
+remain valid. Start a fresh query for a new pagination cursor. Reindexing the Markdown can change
+fragment boundaries because the parsers differ.
+
+## Private index API
+
+Each base URL exposes the following operations. A successful write acknowledges durable replacement. A failed write may be retried. Run these routes only on the private index servers.
+
+| Request | Body | Response |
+|---|---|---|
+| `PUT /documents/{sha256}` | Ordered JSON array of `{text, section}` | 204 after replacing the digest's records |
+| `DELETE /documents/{sha256}` | Empty | 204, including when already absent |
+| `POST /search` on chunk index | `{hashes, query, limit, offset}` | Array of `{sha256, position, text, section}` |
+| `POST /search` on graph index | `{hashes, node, limit, offset}` | Array of `{source, target, description, sha256, first, last}` |
+
+Positions are zero-based. Graph evidence covers both endpoints of the fragment range. An entity has a null target. A null query returns reading order within each document, and a null node returns the graph overview. Both indexes filter by the supplied hashes before ranking or paging. The supplied servers accept up to 64 MiB of serialized fragments per request.
+
+Clients use HTTP or MCP. See [ARCHITECTURE.md](ARCHITECTURE.md), [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).

@@ -1,0 +1,327 @@
+"""Exercise the deployable API and both index transports, including their real SQL writes."""
+
+import hashlib
+import os
+import socket
+import time
+from contextlib import contextmanager
+from threading import Thread
+
+import httpx
+import uvicorn
+from native_server import native_server
+
+from agent_knowledge_base.backends.tantivy import TantivyChunkIndex
+from agent_knowledge_base.index_service import create_chunks_app
+
+
+@contextmanager
+def serve(app):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        server = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
+        thread = Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 5
+            while not server.started:
+                assert thread.is_alive() and time.monotonic() < deadline
+                time.sleep(0.01)
+            yield f"http://127.0.0.1:{sock.getsockname()[1]}"
+        finally:
+            server.should_exit = True
+            thread.join(5)
+            assert not thread.is_alive()
+
+
+@contextmanager
+def graph_server(db, on_passage=None):
+    from litestar import Litestar, post
+    from litestar.params import JSONBody
+
+    @post("/chat/completions", status_code=200)
+    async def completion(data: JSONBody[dict]) -> dict:
+        prompt = data["messages"][0]["content"]
+        passage = prompt.rsplit("\nText: ", 1)[1].removesuffix("\n######################\nOutput:")
+        if on_passage is not None:
+            await on_passage(passage)
+        fact = '("relationship"<|>Prism<|>Light<|>Verified passage<|>1)##<|COMPLETE|>'
+        return {"choices": [{"finish_reason": "stop", "message": {"content": fact}}]}
+
+    with (
+        serve(Litestar([completion])) as model,
+        native_server(
+            "agent-knowledge-graph",
+            AK_GRAPH_DATABASE_URL=db,
+            AK_LLM_BASE_URL=model,
+            AK_LLM_MODEL="offline-test",
+            AK_LLM_API_KEY="test",
+        ) as graph,
+    ):
+        yield str(graph.base_url).rstrip("/")
+
+
+def test_api_with_external_indexes(tmp_path, monkeypatch):
+    # CI supplies a dedicated PostgreSQL database; local runs use a fresh SQLite file.
+    db = os.getenv("AK_TEST_DATABASE_URL", f"sqlite:///{tmp_path / 'state.db'}")
+    monkeypatch.setenv("AK_DATABASE_URL", db)
+    monkeypatch.setenv("AK_SOURCES_DIR", str(tmp_path))
+    digest = hashlib.sha256(b"A prism separates light.").hexdigest()
+    source = tmp_path / "lesson.md"
+    source.write_bytes(b"A prism separates light.")
+    payload = {"sha256": digest, "source_ref": source.name}
+    scope = {"scope": ["optics"]}
+    headers = {"X-Material-IDs": '["optics"]'}
+    monkeypatch.setenv("AK_INDEX_TOKEN", "chunks-secret")
+    chunk_app = create_chunks_app(lambda: TantivyChunkIndex(tmp_path / "tantivy"))
+    monkeypatch.setenv("AK_INDEX_TOKEN", "graph-secret")
+    with serve(chunk_app) as chunks, graph_server(db) as graph:
+        monkeypatch.setenv("AK_CHUNK_INDEX_URL", chunks)
+        monkeypatch.setenv("AK_CHUNK_INDEX_TOKEN", "chunks-secret")
+        monkeypatch.setenv("AK_GRAPH_INDEX_URL", graph)
+        monkeypatch.setenv("AK_GRAPH_INDEX_TOKEN", "graph-secret")
+        assert (
+            httpx.post(chunks + "/search", json=dict(hashes=[], offset=0, limit=1)).status_code
+            == 401
+        )
+        for credential, expected in [("expired", "error"), ("chunks-secret", "ready")]:
+            monkeypatch.setenv("AK_CHUNK_INDEX_TOKEN", credential)
+            with native_server() as api:
+                prior = "missing" if credential == "expired" else "error"
+                status_url = f"/index/status/{digest}"
+                probe = api.get(status_url)
+                assert probe.status_code == 200
+                assert probe.json() == {"status": prior}
+                assert probe.headers["cache-control"] == "no-store"
+                assert api.get("/index/status/not-a-sha256").status_code == 400
+                assert api.put("/materials/optics/index", json=payload).status_code == 202
+                deadline = time.monotonic() + 8
+                while (state := api.post("/index/status", json=scope).json()[0])[
+                    "status"
+                ] == "processing":
+                    assert time.monotonic() < deadline
+                    time.sleep(0.02)
+                assert state["status"] == expected, state
+                assert api.get(status_url).json() == {"status": expected}
+                if expected == "error":
+                    assert not api.post("/graph", json=scope, headers=headers).json()[
+                        "structured_content"
+                    ]["items"]
+        source.unlink()
+        with native_server() as api:
+            assert api.get(status_url).json() == {"status": "ready"}
+            assert api.put("/materials/optics/index", json=payload).json()["duplicate"]
+            ref = api.post("/graph", json=scope, headers=headers).json()["structured_content"][
+                "items"
+            ][0]["references"][0]
+            page = api.post(
+                "/chunks",
+                json={**scope, "sha256": ref["sha256"], "fragment": ref["fragment"]},
+                headers=headers,
+            ).json()["structured_content"]
+            assert page["items"][0]["text"] == "A prism separates light."
+            assert api.delete("/materials/optics/index").status_code == 204
+            assert api.get(status_url).json() == {"status": "missing"}
+            for url, token in ((chunks, "chunks-secret"), (graph, "graph-secret")):
+                res = httpx.post(
+                    url + "/search",
+                    json=dict(hashes=[digest], offset=0, limit=1),
+                    headers={"Authorization": "Bearer " + token},
+                )
+                assert res.raise_for_status().json() == []
+
+
+def test_file_limit_through_http(tmp_path, monkeypatch):
+    import asyncio
+    from threading import Event
+
+    from litestar import Litestar, get
+    from litestar.params import FromPath
+
+    db = f"sqlite:///{tmp_path / 'state.db'}"
+    monkeypatch.setenv("AK_DATABASE_URL", db)
+    monkeypatch.setenv("AK_SOURCES_DIR", str(tmp_path))
+    monkeypatch.setenv("AK_MAX_CONCURRENT_FILES", "2")
+    from concurrent.futures import ThreadPoolExecutor
+
+    two_active, release = Event(), Event()
+    extracted, reads = [], []
+
+    @get("/{name:str}", media_type="text/plain")
+    async def markdown(name: FromPath[str]) -> str:
+        reads.append(name)
+        return name
+
+    async def paused_extract(passage):
+        extracted.append(passage)
+        if len(extracted) == 2:
+            two_active.set()
+        assert await asyncio.to_thread(release.wait, 8)
+
+    chunk_app = create_chunks_app(lambda: TantivyChunkIndex(tmp_path / "chunks"))
+    with (
+        serve(Litestar([markdown])) as origin,
+        serve(chunk_app) as chunks,
+        graph_server(db, paused_extract) as graph,
+    ):
+        monkeypatch.setenv("AK_SOURCE_ORIGIN", origin)
+        monkeypatch.setenv("AK_CHUNK_INDEX_URL", chunks)
+        monkeypatch.setenv("AK_GRAPH_INDEX_URL", graph)
+        with native_server() as api:
+
+            def upload(name, source):
+                body = {
+                    "sha256": hashlib.sha256(source.encode()).hexdigest(),
+                    "source_ref": origin + "/" + source,
+                }
+                response = api.put(f"/materials/{name}/index", json=body)
+                assert response.status_code == 202
+                return response.json()
+
+            try:
+                # Two features first use the same file concurrently.
+                status_url = "/index/status/" + hashlib.sha256(b"one").hexdigest()
+                assert api.get(status_url).json() == {"status": "missing"}
+                assert not reads and not extracted
+                with ThreadPoolExecutor(max_workers=2) as callers:
+                    first_uses = list(callers.map(lambda _: upload("one", "one"), range(2)))
+                assert sorted(r["duplicate"] for r in first_uses) == [False, True]
+                assert all(r["status"] == "processing" for r in first_uses)
+                assert api.get(status_url).json() == {"status": "processing"}
+                for name in ("two", "three"):
+                    assert not upload(name, name)["duplicate"]
+                assert upload("copy", "one")["duplicate"]
+                assert two_active.wait(6)
+                assert sorted(reads) == sorted(extracted) == ["one", "two"]
+            finally:
+                release.set()
+            scope = {"scope": ["one", "copy", "two", "three"]}
+            deadline = time.monotonic() + 8
+            while True:
+                rows = api.post("/index/status", json=scope).json()
+                if all(row["status"] == "ready" for row in rows):
+                    break
+                assert time.monotonic() < deadline, rows
+                time.sleep(0.02)
+            assert sorted(reads) == sorted(extracted) == ["one", "three", "two"]
+
+
+def test_delete_and_rebind_while_previous_job_is_running(tmp_path, monkeypatch):
+    import asyncio
+    from threading import Event
+
+    entered, release = Event(), Event()
+    db = f"sqlite:///{tmp_path}/catalog.sqlite"
+    monkeypatch.setenv("AK_DATABASE_URL", db)
+    monkeypatch.setenv("AK_SOURCES_DIR", str(tmp_path))
+    monkeypatch.setenv("AK_MAX_CONCURRENT_FILES", "2")
+    source = tmp_path / "lesson.md"
+    source.write_bytes(b"Proof")
+    payload = {"source_ref": source.name, "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
+    calls = []
+
+    async def paused(passage):
+        calls.append(passage)
+        entered.set()
+        assert await asyncio.to_thread(release.wait, 6)
+
+    with (
+        serve(create_chunks_app(lambda: TantivyChunkIndex(tmp_path / "chunks"))) as chunks,
+        graph_server(db, paused) as graph,
+    ):
+        monkeypatch.setenv("AK_CHUNK_INDEX_URL", chunks)
+        monkeypatch.setenv("AK_GRAPH_INDEX_URL", graph)
+        with native_server() as client:
+            try:
+                assert client.put("/materials/first/index", json=payload).status_code == 202
+                assert entered.wait(4)
+                assert client.delete("/materials/first/index").status_code == 204
+                assert client.post("/index/status", json={"scope": ["first"]}).json() == [
+                    {"id": "first", "status": "missing"}
+                ]
+                assert client.put("/materials/rebound/index", json=payload).status_code == 202
+            finally:
+                release.set()
+            scope = {"scope": ["rebound"]}
+            deadline = time.monotonic() + 6
+            while client.post("/index/status", json=scope).json()[0]["status"] == "processing":
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            page = client.post(
+                "/chunks", json=scope, headers={"X-Material-IDs": '["rebound"]'}
+            ).json()
+            assert page["structured_content"]["items"][0]["text"] == "Proof"
+            assert calls == ["Proof", "Proof"]
+            assert client.delete("/materials/rebound/index").status_code == 204
+
+
+def test_graph_worker_abort_retry_and_scope(tmp_path):
+    import asyncio
+    from threading import Event
+
+    entered, release = Event(), Event()
+    calls = []
+
+    async def stall(passage):
+        calls.append(passage)
+        if passage == "0\n\npart":
+            entered.set()
+            assert await asyncio.to_thread(release.wait, 5)
+        if passage == "8\n\npart":
+            release.set()
+        if passage == "invalid":
+            raise ValueError("rejected")
+
+    with (
+        graph_server(f"sqlite:///{tmp_path}/graph", stall) as url,
+        httpx.Client(base_url=url) as client,
+    ):
+
+        def upload(key, rows):
+            return client.put(f"/documents/{key}", json=rows).status_code
+
+        def search(key, node=None):
+            return (
+                client.post("/search", json=dict(hashes=[key], limit=20, offset=0, node=node))
+                .raise_for_status()
+                .json()
+            )
+
+        original = [{"text": "old", "section": ""}]
+        assert upload("key", original) == 204
+        old = search("key")
+        assert old and search("other") == [] and search("key", "PRISM") == old
+        assert (
+            client.put("/documents/key", content=b'[{"text":"late","section":""},]').status_code
+            == 400
+        )
+        assert search("key") == old
+        assert client.base_url.port is not None
+        with socket.create_connection(("127.0.0.1", client.base_url.port), timeout=5) as conn:
+            conn.sendall(
+                b"PUT /documents/key HTTP/1.1\r\nHost: localhost\r\nContent-Length: 90000\r\n\r\n["
+            )
+            conn.sendall(
+                b",".join(f'{{"text":"part","section":"{i}"}}'.encode() for i in range(12)) + b","
+            )
+            assert entered.wait(4) and release.wait(4)
+        # A new write must acquire the writer after disconnect. A failed model call preserves the old facts.
+        assert upload("key", [{"text": "invalid", "section": ""}]) == 502
+        assert search("key") == old
+        for _ in range(2):
+            assert (
+                upload(
+                    "key",
+                    [
+                        {"text": "a", "section": "A"},
+                        {"text": "b", "section": "A"},
+                        {"text": "c", "section": "B"},
+                    ],
+                )
+                == 204
+            )
+            assert [(r["first"], r["last"]) for r in search("key")] == [(0, 1), (2, 2)]
+        assert "A\n\na\n\nb" in calls and "B\n\nc" in calls
+        for _ in range(2):
+            assert client.delete("/documents/key").status_code == 204
+            assert search("key") == []
