@@ -1,0 +1,28 @@
+version: 2
+updates:
+  - package-ecosystem: uv
+    labels: [maintenance]
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      dependencies:
+        patterns: ["*"]
+
+  - package-ecosystem: cargo
+    labels: [maintenance]
+    directory: /api
+    schedule:
+      interval: monthly
+    groups:
+      dependencies:
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    labels: [maintenance, ci]
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
