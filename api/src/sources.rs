@@ -1,7 +1,11 @@
 use crate::{markdown, payload::Payload};
 use anyhow::{Result, ensure};
+use futures_util::TryStreamExt;
 use reqwest::{Client, Url};
+use sha2::{Digest, Sha256};
 use std::{env, path::PathBuf, time::Duration};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio_util::io::StreamReader;
 
 pub struct Sources {
     directory: PathBuf,
@@ -48,26 +52,43 @@ impl Sources {
                     && url.password().is_none(),
                 "Source origin is not allowed"
             );
-            let mut response = self.client.get(url).send().await?;
+            let response = self.client.get(url).send().await?;
             ensure!(response.status().is_success(), "Source fetch failed");
             let size = response.content_length().unwrap_or(0);
             ensure!(size <= limit as u64, "Source too large");
-            let mut bytes = Vec::with_capacity(size as usize);
-            while let Some(block) = response.chunk().await? {
-                ensure!(block.len() <= limit - bytes.len(), "Source too large");
-                bytes.extend_from_slice(&block);
-            }
-            return tokio::task::spawn_blocking(move || {
-                Payload::prepare(&bytes, &digest, limit * 4)
-            })
-            .await?;
+            let input = StreamReader::new(response.bytes_stream().map_err(std::io::Error::other));
+            return stage(input, &digest, limit).await;
         }
         ensure!(!reference.starts_with("//"), "Invalid source reference");
         let root = self.directory.clone();
-        tokio::task::spawn_blocking(move || {
-            let bytes = markdown::local_bytes(&root, &reference, limit)?;
-            Payload::prepare(&bytes, &digest, limit * 4)
-        })
-        .await?
+        let file =
+            tokio::task::spawn_blocking(move || markdown::local_file(&root, &reference, limit))
+                .await??;
+        stage(tokio::fs::File::from_std(file), &digest, limit).await
     }
+}
+
+// Both transports follow the same byte limit and digest check, including unknown-length bodies.
+async fn stage(mut input: impl AsyncRead + Unpin, digest: &str, limit: usize) -> Result<Payload> {
+    let mut snapshot = tokio::fs::File::from_std(tempfile::tempfile()?);
+    let mut hasher = Sha256::new();
+    let mut remaining = limit;
+    let mut buf = vec![0; 64 * 1024];
+    loop {
+        let n = input.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        ensure!(n <= remaining, "Source too large");
+        remaining -= n;
+        hasher.update(&buf[..n]);
+        snapshot.write_all(&buf[..n]).await?;
+    }
+    ensure!(
+        format!("{:x}", hasher.finalize()) == digest,
+        "digest mismatch"
+    );
+    snapshot.flush().await?;
+    let file = snapshot.into_std().await;
+    tokio::task::spawn_blocking(move || Payload::prepare(file, limit * 4)).await?
 }

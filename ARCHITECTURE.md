@@ -18,7 +18,9 @@ flowchart LR
 
 Run one API process per catalog. The catalog binds a material ID to its content hash. An existing digest shares the same indexing job and ready data across IDs. The server opens a source only after acquiring a file slot. `AK_MAX_CONCURRENT_FILES` bounds active documents. Writes for a single digest run in order.
 
-The API verifies the supplied SHA-256 on at most `AK_MAX_DOCUMENT_BYTES` source bytes (500 MiB by default). It parses UTF-8 Markdown and writes one ordered JSON array to a temporary file, limited to four times the configured document size per active document. Each index receives its own PUT from that file. A transient failure can replay the PUT once. Set `TMPDIR` to a writable disk-backed directory. Memory use still depends on the size and structure of active Markdown files.
+The catalog stages local and trusted HTTP sources in a private file, checks the size while reading and verifies the SHA-256 of the original bytes before parsing. A short-lived parser reads standalone paragraphs in 64 KiB windows and parses independent Markdown blocks in batches up to 512 KiB. Documents requiring global context (for example link definitions or raw HTML) are reparsed from the verified, read-only file mapping with the full CommonMark grammar. The Unix parser's address-space limit includes that mapping. If the document cannot be parsed within this budget, the job reports `error` and neither index receives a partial payload.
+
+The final fragment file is limited to four times the configured source size. Allow up to five times `AK_MAX_DOCUMENT_BYTES` of disk per active catalog job for the snapshot and fragments. Both indexes receive the same file, including on a transient PUT retry. A binding becomes ready after both writes succeed.
 
 Each indexing job has a token. The material becomes ready after both endpoints acknowledge the current job. Removing the last ID invalidates the token and hides the material immediately. A writer already using that digest finishes before cleanup. The server retries orphan cleanup at startup and marks interrupted jobs as retryable errors.
 

@@ -218,6 +218,8 @@ def test_https_origin_and_index_connections(tmp_path, monkeypatch):
     seen = []
 
     class SourceAndIndexes(BaseHTTPRequestHandler):
+        reject_chunks = True
+
         def do_GET(self):
             seen.append(self.path)
             if self.path == "/redirect":
@@ -226,9 +228,11 @@ def test_https_origin_and_index_connections(tmp_path, monkeypatch):
                 self.end_headers()
                 return
             self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
+            data = {"/wrong": b"wrong", "/large": b"L" * 2049}.get(self.path, body)
+            if self.path != "/large":
+                self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(data[:-1] if self.path == "/interrupted" else data)
 
         def do_PUT(self):
             token = "graph-key" if self.path.startswith("/graph/") else "chunk-key"
@@ -237,6 +241,10 @@ def test_https_origin_and_index_connections(tmp_path, monkeypatch):
                 return
             seen.append(self.path)
             self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path.startswith("/chunks/") and type(self).reject_chunks:
+                type(self).reject_chunks = False
+                self.send_error(400)
+                return
             self.send_response(204)
             self.end_headers()
 
@@ -279,15 +287,20 @@ def test_https_origin_and_index_connections(tmp_path, monkeypatch):
             "AK_GRAPH_INDEX_URL": origin + "/graph",
             "AK_GRAPH_INDEX_TOKEN": "graph-key",
             "AK_CHUNK_INDEX_URL": origin + "/chunks",
+            "AK_MAX_DOCUMENT_BYTES": "2048",
             "AK_CHUNK_INDEX_TOKEN": "chunk-key",
         }.items():
             monkeypatch.setenv(name, value)
         try:
             with native_server() as client:
-                # Retry one digest after checking two denied source references.
+                # Retry the same binding after source and index failures.
                 for ref, expected in [
                     (origin.replace("127.0.0.1", "localhost") + "/foreign", "error"),
                     (origin + "/redirect", "error"),
+                    (origin + "/wrong", "error"),
+                    (origin + "/large", "error"),
+                    (origin + "/interrupted", "error"),
+                    (origin + "/source", "error"),
                     (origin + "/source", "ready"),
                 ]:
                     assert (
@@ -306,6 +319,12 @@ def test_https_origin_and_index_connections(tmp_path, monkeypatch):
                     assert state == expected
                 assert seen == [
                     "/redirect",
+                    "/wrong",
+                    "/large",
+                    "/interrupted",
+                    "/source",
+                    f"/graph/documents/{digest}",
+                    f"/chunks/documents/{digest}",
                     "/source",
                     f"/graph/documents/{digest}",
                     f"/chunks/documents/{digest}",

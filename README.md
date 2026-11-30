@@ -16,6 +16,7 @@ The Rust server exposes HTTP and MCP from one binary. Supply a SQLite or Postgre
 | `AK_CHUNK_INDEX_TOKEN`, `AK_GRAPH_INDEX_TOKEN` | Optional bearer credentials, scoped to each endpoint |
 | `AK_MAX_DOCUMENT_BYTES` | Maximum Markdown size in bytes (default 524288000, 500 MiB). Set the same value on the API and both indexes. |
 | `AK_MAX_CONCURRENT_FILES` | Maximum distinct files indexed at once (positive integer, default 1) |
+| `AK_PARSER_MEMORY_BYTES` | Unix address-space ceiling per catalog parser, including the source mapping (default 805306368 bytes, 768 MiB). An inherited lower limit still applies. |
 | `AK_SOURCE_ORIGIN` | Optional trusted origin for remote Markdown |
 
 ```sh
@@ -71,7 +72,7 @@ just graph
 The chunk worker downloads its pinned model on first start. The graph worker includes its token
 vocabulary and binds to `127.0.0.1:8768`. Set `AK_HOST` and `AK_PORT` in its environment to override.
 Set `AK_MAX_CONCURRENT_FILES` on both the API and graph worker to allow more than one active file.
-Tantivy uses a single writer. Use a disk-backed `TMPDIR` for staged fragments and facts.
+Tantivy uses a single writer. Use a disk-backed `TMPDIR` for catalog snapshots, serialized fragments and graph facts. Allow up to five times the document limit per active catalog job.
 
 **Migrating a prototype deployment.** Stop the old writers and reuse the catalog, graph facts
 database, chunk index directory and endpoint URLs. For SQLite, keep the existing file on a writable

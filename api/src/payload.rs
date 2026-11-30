@@ -10,11 +10,13 @@ use tempfile::NamedTempFile;
 struct LimitedFile<'a> {
     file: &'a mut std::fs::File,
     remaining: usize,
+    exceeded: bool,
 }
 
 impl Write for LimitedFile<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() > self.remaining {
+            self.exceeded = true;
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "index payload exceeds configured limit",
@@ -29,23 +31,105 @@ impl Write for LimitedFile<'_> {
     }
 }
 
+// The CommonMark fallback can build a document-wide syntax tree. Keep its entire
+// address space (including the snapshot mapping) out of the server's heap and bounded.
+#[cfg(unix)]
+fn limit_parser_memory() -> Result<()> {
+    let budget = parser_budget()?;
+    for (resource, ceiling) in [(libc::RLIMIT_AS, budget), (libc::RLIMIT_CORE, 0)] {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // Only this process changes its own limits; keep a stricter inherited limit.
+        if unsafe { libc::getrlimit(resource, &mut limit) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        limit.rlim_cur = limit.rlim_cur.min(ceiling);
+        if unsafe { libc::setrlimit(resource, &limit) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+
+pub fn parser_budget() -> Result<u64> {
+    let bytes = std::env::var("AK_PARSER_MEMORY_BYTES")
+        .unwrap_or_else(|_| "805306368".into())
+        .parse()?;
+    anyhow::ensure!(bytes > 0, "invalid AK_PARSER_MEMORY_BYTES");
+    Ok(bytes)
+}
+
+pub fn parse_stdio() -> Result<()> {
+    #[cfg(unix)]
+    let (input, mut output) = {
+        use std::os::fd::AsFd;
+        limit_parser_memory()?;
+        (
+            std::fs::File::from(std::io::stdin().as_fd().try_clone_to_owned()?),
+            std::fs::File::from(std::io::stdout().as_fd().try_clone_to_owned()?),
+        )
+    };
+    #[cfg(windows)]
+    let (input, mut output) = {
+        use std::os::windows::io::AsHandle;
+        (
+            std::fs::File::from(std::io::stdin().as_handle().try_clone_to_owned()?),
+            std::fs::File::from(std::io::stdout().as_handle().try_clone_to_owned()?),
+        )
+    };
+    let limit = std::env::args()
+        .nth(2)
+        .ok_or_else(|| anyhow::anyhow!("missing payload limit"))?
+        .parse()?;
+    Payload::parse(&input, &mut output, limit)
+}
+
 pub struct Payload(NamedTempFile);
 
 impl Payload {
-    pub fn prepare(bytes: &[u8], digest: &str, limit: usize) -> Result<Self> {
-        let mut file = NamedTempFile::new()?;
-        {
+    pub fn prepare(source: std::fs::File, limit: usize) -> Result<Self> {
+        let file = NamedTempFile::new()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .arg("--parse-markdown")
+            .arg(limit.to_string())
+            .stdin(source)
+            .stdout(file.reopen()?)
+            .status()?;
+        anyhow::ensure!(status.success(), "Markdown parser failed");
+        Ok(Self(file))
+    }
+
+    pub fn parse(source: &std::fs::File, output: &mut std::fs::File, limit: usize) -> Result<()> {
+        use std::io::Seek;
+        for mode in [
+            markdown::Mode::Lines,
+            markdown::Mode::Blocks,
+            markdown::Mode::Document,
+        ] {
+            output.rewind()?;
+            output.set_len(0)?;
             let mut out = BufWriter::with_capacity(
                 64 * 1024,
                 LimitedFile {
-                    file: file.as_file_mut(),
+                    file: output,
                     remaining: limit,
+                    exceeded: false,
                 },
             );
-            markdown::write_verified(bytes, digest, &mut out)?;
-            out.flush()?;
+            match markdown::write_file(source, &mut out, mode) {
+                Ok(true) => {
+                    out.flush()?;
+                    break;
+                }
+                Ok(false) => (),
+                // A later reference definition can change earlier fragment sizes.
+                Err(_) if out.get_ref().exceeded && !matches!(mode, markdown::Mode::Document) => (),
+                Err(e) => return Err(e),
+            }
         }
-        Ok(Self(file))
+        Ok(())
     }
 
     pub async fn replace(&self, client: &reqwest::Client, url: &str) -> Result<()> {
@@ -86,17 +170,57 @@ impl Payload {
 mod tests {
     use super::*;
     use axum::{Router, body::Bytes, http::StatusCode, routing::put};
-    use sha2::{Digest, Sha256};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn streaming_and_replayed_blocks_preserve_citations() -> Result<()> {
+        use std::io::{Read, Seek};
+        let long = format!("Привет {}", "ж a ".repeat(32_768));
+        let fenced = "Параграф [урок](url).\n\n- one\n- two\n\n```md\n\n# code\n```\n\n";
+        let batches = format!("\u{feff}# Глава\r\n\r\n{}", fenced.repeat(4_000));
+        for text in [
+            format!("# A\n\n{long}\n\n## B\n\nend"),
+            batches.clone(),
+            format!("{batches}See [paper].\n\n[paper]: https://example.org"),
+            format!("{batches}<script>hidden</script>\n\n<table><tr><td>cell</td></tr></table>"),
+            format!("{batches}{}", "я".repeat(300_000)),
+            "a **bold** [link](url)\n\nsettled\n---".to_owned(),
+        ] {
+            let mut source = tempfile::tempfile()?;
+            source.write_all(text.as_bytes())?;
+            let mut reference = Vec::new();
+            markdown::write_file(&source, &mut reference, markdown::Mode::Document)?;
+            let mut output = tempfile::tempfile()?;
+            Payload::parse(&source, &mut output, usize::MAX)?;
+            output.rewind()?;
+            let mut result = Vec::new();
+            output.read_to_end(&mut result)?;
+            assert!(result == reference, "fragment payload differs");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_utf8_and_oversized_output() -> Result<()> {
+        for (text, limit) in [(&b"\xff"[..], 1024), (&b"valid"[..], 2)] {
+            let mut source = tempfile::tempfile()?;
+            source.write_all(text)?;
+            assert!(Payload::parse(&source, &mut tempfile::tempfile()?, limit).is_err());
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn retries_the_exact_payload_after_the_source_is_gone() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let source = dir.path().join("lesson.md");
         std::fs::write(&source, "# Section\n\nOriginal text.")?;
-        let digest = format!("{:x}", Sha256::digest(std::fs::read(&source)?));
-        assert!(Payload::prepare(&std::fs::read(&source)?, "wrong", 1024).is_err());
-        let payload = Payload::prepare(&std::fs::read(&source)?, &digest, 1024)?;
+        let payload = Payload(NamedTempFile::new()?);
+        Payload::parse(
+            &std::fs::File::open(&source)?,
+            &mut payload.0.reopen()?,
+            1024,
+        )?;
         let path = payload.0.path().to_owned();
         std::fs::remove_file(source)?;
         let received = Arc::new(Mutex::new(Vec::new()));

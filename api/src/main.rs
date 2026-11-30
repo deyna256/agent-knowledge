@@ -109,8 +109,16 @@ async fn remove(State(api): State<App>, Path(id): Path<String>) -> Result<Status
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--parse-markdown") {
+        return payload::parse_stdio();
+    }
+    serve()
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() -> Result<()> {
+async fn serve() -> Result<()> {
+    payload::parser_budget()?;
     let limit: usize = env::var("AK_MAX_CONCURRENT_FILES")
         .unwrap_or_else(|_| "1".into())
         .parse()?;

@@ -7,6 +7,7 @@ services:
     environment:
       AK_MAX_CONCURRENT_FILES: ${AK_MAX_CONCURRENT_FILES:-1}
       AK_MAX_DOCUMENT_BYTES: ${AK_MAX_DOCUMENT_BYTES:-524288000}
+      AK_PARSER_MEMORY_BYTES: ${AK_PARSER_MEMORY_BYTES:-805306368}
       AK_DATABASE_URL: ${AK_DATABASE_URL:?Set the external database URL in .env}
       AK_CHUNK_INDEX_URL: ${AK_CHUNK_INDEX_URL:?Set the chunk index URL in .env}
       AK_GRAPH_INDEX_URL: ${AK_GRAPH_INDEX_URL:?Set the graph index URL in .env}
