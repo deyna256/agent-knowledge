@@ -2,6 +2,18 @@
 
 <!-- towncrier release notes start -->
 
+## [0.2.0] - 2026-11-30
+
+### Changed
+
+- Custom Python indexes now require replace_stream; indexes with only replace fail at startup. The HTTP API and direct Tantivy replace calls are unchanged.
+
+### Fixed
+
+- Clean up unused index data in batches at startup. Retry failed deletions on the next start.
+- Reduce Markdown indexing memory use for paragraphs, simple lists and tables. Keep citation positions unchanged.
+
+
 ## [0.1.1] - 2026-11-30
 
 ### Added
