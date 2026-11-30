@@ -45,35 +45,7 @@
             }
           },
           "400": {
-            "description": "Bad request syntax or unsupported method",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "properties": {
-                    "status_code": {
-                      "type": "integer"
-                    },
-                    "detail": {
-                      "type": "string"
-                    },
-                    "extra": {
-                      "additionalProperties": {},
-                      "type": [
-                        "null",
-                        "object",
-                        "array"
-                      ]
-                    }
-                  },
-                  "type": "object",
-                  "required": [
-                    "detail",
-                    "status_code"
-                  ],
-                  "description": "Validation Exception"
-                }
-              }
-            }
+            "$ref": "#/components/responses/BadRequest"
           },
           "202": {
             "description": "Indexing is in progress"
@@ -103,35 +75,7 @@
             "description": "Request fulfilled, nothing follows"
           },
           "400": {
-            "description": "Bad request syntax or unsupported method",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "properties": {
-                    "status_code": {
-                      "type": "integer"
-                    },
-                    "detail": {
-                      "type": "string"
-                    },
-                    "extra": {
-                      "additionalProperties": {},
-                      "type": [
-                        "null",
-                        "object",
-                        "array"
-                      ]
-                    }
-                  },
-                  "type": "object",
-                  "required": [
-                    "detail",
-                    "status_code"
-                  ],
-                  "description": "Validation Exception"
-                }
-              }
-            }
+            "$ref": "#/components/responses/BadRequest"
           }
         },
         "deprecated": false
@@ -224,35 +168,7 @@
             }
           },
           "400": {
-            "description": "Bad request syntax or unsupported method",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "properties": {
-                    "status_code": {
-                      "type": "integer"
-                    },
-                    "detail": {
-                      "type": "string"
-                    },
-                    "extra": {
-                      "additionalProperties": {},
-                      "type": [
-                        "null",
-                        "object",
-                        "array"
-                      ]
-                    }
-                  },
-                  "type": "object",
-                  "required": [
-                    "detail",
-                    "status_code"
-                  ],
-                  "description": "Validation Exception"
-                }
-              }
-            }
+            "$ref": "#/components/responses/BadRequest"
           }
         },
         "deprecated": false
@@ -284,35 +200,7 @@
             }
           },
           "400": {
-            "description": "Bad request syntax or unsupported method",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "properties": {
-                    "status_code": {
-                      "type": "integer"
-                    },
-                    "detail": {
-                      "type": "string"
-                    },
-                    "extra": {
-                      "additionalProperties": {},
-                      "type": [
-                        "null",
-                        "object",
-                        "array"
-                      ]
-                    }
-                  },
-                  "type": "object",
-                  "required": [
-                    "detail",
-                    "status_code"
-                  ],
-                  "description": "Validation Exception"
-                }
-              }
-            }
+            "$ref": "#/components/responses/BadRequest"
           }
         },
         "deprecated": false,
@@ -345,35 +233,7 @@
             }
           },
           "400": {
-            "description": "Bad request syntax or unsupported method",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "properties": {
-                    "status_code": {
-                      "type": "integer"
-                    },
-                    "detail": {
-                      "type": "string"
-                    },
-                    "extra": {
-                      "additionalProperties": {},
-                      "type": [
-                        "null",
-                        "object",
-                        "array"
-                      ]
-                    }
-                  },
-                  "type": "object",
-                  "required": [
-                    "detail",
-                    "status_code"
-                  ],
-                  "description": "Validation Exception"
-                }
-              }
-            }
+            "$ref": "#/components/responses/BadRequest"
           }
         },
         "deprecated": false,
@@ -530,6 +390,39 @@
           "source_ref"
         ],
         "title": "Upload"
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Bad request syntax or unsupported method",
+        "content": {
+          "application/json": {
+            "schema": {
+              "properties": {
+                "status_code": {
+                  "type": "integer"
+                },
+                "detail": {
+                  "type": "string"
+                },
+                "extra": {
+                  "additionalProperties": {},
+                  "type": [
+                    "null",
+                    "object",
+                    "array"
+                  ]
+                }
+              },
+              "type": "object",
+              "required": [
+                "detail",
+                "status_code"
+              ],
+              "description": "Validation Exception"
+            }
+          }
+        }
       }
     }
   }

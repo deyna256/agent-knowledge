@@ -106,6 +106,7 @@ impl Payload {
         for mode in [
             markdown::Mode::Lines,
             markdown::Mode::Blocks,
+            markdown::Mode::Flat,
             markdown::Mode::Document,
         ] {
             output.rewind()?;
@@ -178,6 +179,11 @@ mod tests {
         let long = format!("Привет {}", "ж a ".repeat(32_768));
         let fenced = "Параграф [урок](url).\n\n- one\n- two\n\n```md\n\n# code\n```\n\n";
         let batches = format!("\u{feff}# Глава\r\n\r\n{}", fenced.repeat(4_000));
+        let list = "- Альфа **жирный** [ссылка]\n- Бета `код` &amp;\n\n".repeat(12_000);
+        let table = format!(
+            "# Глава\n\n| Заголовок | Код |\n|---|---|\n{}",
+            "| Яблоко **текст** | `a\\|b` |\n".repeat(30_000)
+        );
         for text in [
             format!("# A\n\n{long}\n\n## B\n\nend"),
             batches.clone(),
@@ -185,6 +191,13 @@ mod tests {
             format!("{batches}<script>hidden</script>\n\n<table><tr><td>cell</td></tr></table>"),
             format!("{batches}{}", "я".repeat(300_000)),
             "a **bold** [link](url)\n\nsettled\n---".to_owned(),
+            list.clone(),
+            table.clone(),
+            format!("{list}\n+ Другой список\n+ Конец\n"),
+            format!("{list}\n  - Вложенный список\n"),
+            format!("{list}\n[ссылка]: /later\n"),
+            format!("{table}\n[ссылка]: /later\n"),
+            format!("{table}\n<div>HTML</div>\n"),
         ] {
             let mut source = tempfile::tempfile()?;
             source.write_all(text.as_bytes())?;

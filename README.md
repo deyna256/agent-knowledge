@@ -93,4 +93,11 @@ Each base URL exposes the following operations. A successful write acknowledges 
 
 Positions are zero-based. Graph evidence covers both endpoints of the fragment range. An entity has a null target. A null query returns reading order within each document, and a null node returns the graph overview. Both indexes filter by the supplied hashes before ranking or paging. The supplied servers accept up to four times the configured Markdown limit in serialized fragments per request.
 
+**Python adapter migration.** Custom indexes must implement async
+`replace_stream(sha256, fragments: AsyncIterable[Fragment])`. `create_chunks_app` rejects
+indexes with only `replace` at startup. Read the stream to the end, then commit once.
+Keep old data on errors, disconnects or cancellation. Number fragments from zero in input
+order without collecting the whole stream in memory. Calling `replace` for each batch deletes
+earlier batches. Direct `TantivyChunkIndex.replace` calls and the HTTP API are unchanged.
+
 Clients use HTTP or MCP. See [ARCHITECTURE.md](ARCHITECTURE.md), [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).

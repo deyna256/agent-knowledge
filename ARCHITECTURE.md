@@ -18,11 +18,17 @@ flowchart LR
 
 Run one API process per catalog. The catalog binds a material ID to its content hash. An existing digest shares the same indexing job and ready data across IDs. The server opens a source only after acquiring a file slot. `AK_MAX_CONCURRENT_FILES` bounds active documents. Writes for a single digest run in order.
 
-The catalog stages local and trusted HTTP sources in a private file, checks the size while reading and verifies the SHA-256 of the original bytes before parsing. A short-lived parser reads standalone paragraphs in 64 KiB windows and parses independent Markdown blocks in batches up to 512 KiB. Documents requiring global context (for example link definitions or raw HTML) are reparsed from the verified, read-only file mapping with the full CommonMark grammar. The Unix parser's address-space limit includes that mapping. If the document cannot be parsed within this budget, the job reports `error` and neither index receives a partial payload.
+The catalog copies local or trusted HTTP Markdown to a private file, checks its size and verifies SHA-256 before parsing.
+
+The parser runs in a separate process. It reads plain paragraphs in 64 KiB chunks and independent blocks in batches up to 512 KiB. Simple lists (one line per item, no nesting) and Markdown tables use batches up to 384 KiB. Batch boundaries do not change fragment positions.
+
+For Markdown that cannot be split safely, such as HTML blocks or links defined later, the parser discards its partial output and parses the whole file through a read-only mapping. The Unix memory limit includes that mapping. If parsing fails, the job becomes `error`; neither index receives partial output.
 
 The final fragment file is limited to four times the configured source size. Allow up to five times `AK_MAX_DOCUMENT_BYTES` of disk per active catalog job for the snapshot and fragments. Both indexes receive the same file, including on a transient PUT retry. A binding becomes ready after both writes succeed.
 
-Each indexing job has a token. The material becomes ready after both endpoints acknowledge the current job. Removing the last ID invalidates the token and hides the material immediately. A writer already using that digest finishes before cleanup. The server retries orphan cleanup at startup and marks interrupted jobs as retryable errors.
+Removing the last material ID invalidates its job token and hides its data immediately. An active write finishes before cleanup.
+
+Before accepting requests, the server reads unused hashes in pages of 256 and releases the database connection before deleting their index data. A failed deletion stops startup and is retried on the next start. Interrupted jobs are marked `error` and can be submitted again.
 
 ## Read context
 

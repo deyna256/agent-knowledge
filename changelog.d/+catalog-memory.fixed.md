@@ -1,1 +1,1 @@
-Bound catalog memory during Markdown indexing and preserve fragment positions for existing citations.
+Reduce Markdown indexing memory use for paragraphs, simple lists and tables. Keep citation positions unchanged.

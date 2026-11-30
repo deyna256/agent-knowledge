@@ -1,5 +1,8 @@
 import asyncio
 import json
+from collections.abc import AsyncIterable, Sequence
+from dataclasses import dataclass
+from typing import cast
 
 import pytest
 from litestar.testing import TestClient
@@ -7,7 +10,7 @@ from litestar.testing import TestClient
 from agent_knowledge_base.backends.tantivy import TantivyChunkIndex
 from agent_knowledge_base.fragment_stream import InvalidFragments, fragments
 from agent_knowledge_base.index_service import create_chunks_app
-from agent_knowledge_base.indexes import Fragment
+from agent_knowledge_base.indexes import ChunkHit, ChunkIndex, Fragment
 
 
 async def test_fragment_crosses_a_utf8_and_json_boundary():
@@ -110,3 +113,79 @@ async def test_chunk_contract_replace_remove_and_scope(tmp_path):
             assert not chunks.chunks([digest], None, 10, 0)
     finally:
         chunks.close()
+
+
+@pytest.mark.parametrize("method", ["missing", None, 7])
+def test_invalid_factory_is_rejected_at_startup_and_closed(method, monkeypatch):
+    class LegacyIndex:
+        closed = 0
+
+        async def replace(self, digest, rows):
+            pytest.fail("Legacy replacement must not be called")
+
+        def close(self):
+            self.closed += 1
+
+    index = LegacyIndex()
+    if method != "missing":
+        monkeypatch.setattr(index, "replace_stream", method, raising=False)
+    with (
+        pytest.RaisesGroup(pytest.RaisesExc(TypeError, match="requires replace_stream")),
+        TestClient(create_chunks_app(lambda: cast(ChunkIndex, index))),
+    ):
+        pytest.fail("Invalid adapter must fail before serving requests")
+    assert index.closed == 1
+
+
+def test_stream_only_factory_preserves_http_replacement_contract(tmp_path):
+    class StreamIndex:
+        def __init__(self):
+            self.index = TantivyChunkIndex(tmp_path / "index")
+            self.closed = 0
+
+        async def replace_stream(self, sha256: str, fragments: AsyncIterable[Fragment]) -> None:
+            await self.index.replace_stream(sha256, fragments)
+
+        def remove(self, sha256: str) -> None:
+            self.index.remove(sha256)
+
+        def chunks(
+            self, hashes: Sequence[str], query: str | None, limit: int, offset: int
+        ) -> Sequence[ChunkHit]:
+            return self.index.chunks(hashes, query, limit, offset)
+
+        def close(self) -> None:
+            self.closed += 1
+            self.index.close()
+
+    index = StreamIndex()
+    with TestClient(create_chunks_app(lambda: index)) as client:
+        rows = [{"text": word, "section": "chapter"} for word in ["first", "second"]]
+        for _ in range(2):
+            assert client.put("/documents/key", json=rows).status_code == 204
+            assert [(hit.position, hit.text) for hit in index.chunks(["key"], None, 5, 0)] == [
+                (0, "first"),
+                (1, "second"),
+            ]
+        assert client.put("/documents/key", content=b"[]").status_code == 204
+        assert not index.chunks(["key"], None, 5, 0)
+        for _ in range(2):
+            assert client.delete("/documents/key").status_code == 204
+    assert index.closed == 1
+
+
+def test_search_does_not_expose_backend_only_fields(tmp_path):
+    @dataclass(frozen=True)
+    class InternalHit(ChunkHit):
+        internal_note: str = "private"
+
+    class InternalIndex(TantivyChunkIndex):
+        def chunks(self, hashes, query, limit, offset) -> list[ChunkHit]:
+            return [InternalHit("key", 0, "text", "section")]
+
+    with TestClient(create_chunks_app(lambda: InternalIndex(tmp_path / "index"))) as client:
+        response = client.post("/search", json=dict(hashes=["key"], limit=1, offset=0))
+        assert response.status_code == 200
+        assert response.json() == [
+            {"sha256": "key", "position": 0, "text": "text", "section": "section"}
+        ]

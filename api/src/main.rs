@@ -8,7 +8,7 @@ mod reads;
 mod schema;
 mod sources;
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -119,14 +119,7 @@ fn main() -> Result<()> {
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn serve() -> Result<()> {
     payload::parser_budget()?;
-    let limit: usize = env::var("AK_MAX_CONCURRENT_FILES")
-        .unwrap_or_else(|_| "1".into())
-        .parse()?;
-    ensure!(
-        (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&limit),
-        "Invalid AK_MAX_CONCURRENT_FILES"
-    );
-    let api = Service::open(limit).await?;
+    let api = Service::open(agent_knowledge::file_concurrency()?).await?;
     let router = Router::new()
         .route("/index/status", post(status))
         .route("/index/status/{sha256}", get(status_by_hash))

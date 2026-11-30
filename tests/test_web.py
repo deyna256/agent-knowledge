@@ -1,10 +1,9 @@
 import hashlib
-import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 
 import pytest
-from native_server import native_server
+from native_server import native_server, wait_states
 from test_external import graph_server, serve
 
 from agent_knowledge_base.backends.tantivy import TantivyChunkIndex
@@ -31,24 +30,13 @@ def api(tmp_path, monkeypatch, score):
             yield client
 
 
-def wait_ready(api, material):
-    deadline = time.monotonic() + 8
-    while True:
-        state = api.post("/index/status", json={"scope": [material]}).json()[0]["status"]
-        if state != "processing":
-            assert state == "ready"
-            return
-        assert time.monotonic() < deadline
-        time.sleep(0.01)
-
-
 def test_http_management(tmp_path, api):
     text = b"# Optics\n\nA prism separates light."
     (tmp_path / "lesson.md").write_bytes(text)
     upload = {"sha256": hashlib.sha256(text).hexdigest(), "source_ref": "lesson.md"}
     scope = {"scope": ["lesson"]}
     assert api.put("/materials/lesson/index", json=upload).status_code == 202
-    wait_ready(api, "lesson")
+    assert wait_states(api, ["lesson"])[0]["status"] == "ready"
     assert api.put("/materials/lesson/index", json=upload).json()["duplicate"]
     assert (
         api.put("/materials/lesson/index", json={**upload, "sha256": "f" * 64}).status_code == 409
@@ -71,7 +59,7 @@ def test_ranked_pages_and_reading_order(tmp_path, api):
     (tmp_path / "rank.md").write_bytes(data)
     body = {"sha256": hashlib.sha256(data).hexdigest(), "source_ref": "rank.md"}
     assert api.put("/materials/rank/index", json=body).status_code == 202
-    wait_ready(api, "rank")
+    assert wait_states(api, ["rank"])[0]["status"] == "ready"
     api.headers["X-Material-IDs"] = '["rank"]'
     for query in (None, "method"):
         params = {"scope": ["rank"], "query": query}
@@ -112,7 +100,7 @@ def test_removing_alias_during_ranking(tmp_path, monkeypatch):
         monkeypatch.setenv("AK_GRAPH_INDEX_URL", graph)
         with native_server() as api, ThreadPoolExecutor(max_workers=1) as pool:
             assert api.put("/materials/lesson/index", json=body).status_code == 202
-            wait_ready(api, "lesson")
+            assert wait_states(api, ["lesson"])[0]["status"] == "ready"
             assert api.put("/materials/copy/index", json=body).status_code == 200
             pending = pool.submit(
                 api.post,
@@ -309,14 +297,7 @@ def test_https_origin_and_index_connections(tmp_path, monkeypatch):
                         ).status_code
                         == 202
                     )
-                    for _ in range(180):
-                        state = client.post("/index/status", json={"scope": ["remote"]}).json()[0][
-                            "status"
-                        ]
-                        if state != "processing":
-                            break
-                        time.sleep(0.025)
-                    assert state == expected
+                    assert wait_states(client, ["remote"])[0]["status"] == expected
                 assert seen == [
                     "/redirect",
                     "/wrong",

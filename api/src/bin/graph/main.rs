@@ -2,7 +2,7 @@ mod input;
 mod model;
 mod store;
 use agent_knowledge::DigestLocks;
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use axum::{
     Json, Router,
     body::Body,
@@ -143,13 +143,7 @@ async fn search(
 }
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
-    let n: usize = env::var("AK_MAX_CONCURRENT_FILES")
-        .unwrap_or_else(|_| "1".into())
-        .parse()?;
-    ensure!(
-        (1..=Semaphore::MAX_PERMITS).contains(&n),
-        "invalid file concurrency"
-    );
+    let n = agent_knowledge::file_concurrency()?;
     let app = Arc::new(Graph {
         payload_limit: agent_knowledge::document_limit()? * 4,
         db: store::open(&env::var("AK_GRAPH_DATABASE_URL")?).await?,

@@ -15,6 +15,31 @@ pub fn document_limit() -> Result<usize> {
     Ok(bytes)
 }
 
+pub fn file_concurrency() -> Result<usize> {
+    let limit = std::env::var("AK_MAX_CONCURRENT_FILES")
+        .unwrap_or_else(|_| "1".into())
+        .parse()?;
+    ensure!(
+        (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&limit),
+        "invalid AK_MAX_CONCURRENT_FILES"
+    );
+    Ok(limit)
+}
+
+pub fn endpoint_url(input: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(input)?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "invalid HTTP endpoint URL"
+    );
+    Ok(url)
+}
+
 fn connection_url(input: &str) -> Result<String> {
     if input == "sqlite://" || input == "sqlite:///:memory:" {
         return Ok("sqlite::memory:".into());
@@ -65,5 +90,29 @@ impl DigestLocks {
         let lock = Arc::new(tokio::sync::Mutex::new(()));
         locks.insert(hash.into(), Arc::downgrade(&lock));
         lock
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_urls_allow_http_paths_without_credentials_query_or_fragment() {
+        for url in [
+            "http://127.0.0.1:8767/index",
+            "https://example.org/v1/chat/completions",
+        ] {
+            assert_eq!(endpoint_url(url).unwrap().as_str(), url);
+        }
+        for url in [
+            "ftp://example.org",
+            "file:///tmp/index",
+            "https://user:password@example.org",
+            "https://example.org?token=value",
+            "https://example.org#section",
+        ] {
+            assert!(endpoint_url(url).is_err(), "{url}");
+        }
     }
 }

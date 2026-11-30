@@ -52,11 +52,7 @@ async def replace(digest: FromPath[str], request: Request) -> None:
         index = request.app.state.index
         rows = fragments(request.stream())
         try:
-            if hasattr(index, "replace_stream"):
-                await index.replace_stream(digest, rows)
-            else:
-                # Third-party adapters implementing the original Sequence contract.
-                await index.replace(digest, [row async for row in rows])
+            await index.replace_stream(digest, rows)
         except InvalidFragments as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         finally:
@@ -102,6 +98,8 @@ def create_chunks_app(factory: Callable[[], ChunkIndex] = open_chunks) -> Litest
         app.state.index = factory()
         app.state.writer = asyncio.Lock()
         try:
+            if not callable(getattr(app.state.index, "replace_stream", None)):
+                raise TypeError("Chunk index requires replace_stream(digest, fragments)")
             yield
         finally:
             app.state.index.close()

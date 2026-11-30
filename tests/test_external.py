@@ -4,12 +4,14 @@ import hashlib
 import os
 import socket
 import time
+import uuid
 from contextlib import contextmanager
 from threading import Thread
 
 import httpx
+import pytest
 import uvicorn
-from native_server import native_server
+from native_server import native_server, wait_states
 
 from agent_knowledge_base.backends.tantivy import TantivyChunkIndex
 from agent_knowledge_base.index_service import create_chunks_app
@@ -95,12 +97,7 @@ def test_api_with_external_indexes(tmp_path, monkeypatch):
                 assert probe.headers["cache-control"] == "no-store"
                 assert api.get("/index/status/not-a-sha256").status_code == 400
                 assert api.put("/materials/optics/index", json=payload).status_code == 202
-                deadline = time.monotonic() + 8
-                while (state := api.post("/index/status", json=scope).json()[0])[
-                    "status"
-                ] == "processing":
-                    assert time.monotonic() < deadline
-                    time.sleep(0.02)
+                state = wait_states(api, scope["scope"])[0]
                 assert state["status"] == expected, state
                 assert api.get(status_url).json() == {"status": expected}
                 if expected == "error":
@@ -197,23 +194,11 @@ def test_file_limit_through_http(tmp_path, monkeypatch):
             finally:
                 release.set()
             scope = {"scope": ["one", "copy", "two", "three"]}
-            deadline = time.monotonic() + 8
-            while True:
-                rows = api.post("/index/status", json=scope).json()
-                if all(row["status"] == "ready" for row in rows):
-                    break
-                assert time.monotonic() < deadline, rows
-                time.sleep(0.02)
+            assert all(row["status"] == "ready" for row in wait_states(api, scope["scope"]))
             assert sorted(reads) == sorted(extracted) == ["one", "three", "two"]
             for name, expected in [("a" * 64, "ready"), ("a" * 65, "error")]:
                 upload(name, name)
-                deadline = time.monotonic() + 8
-                while (state := api.post("/index/status", json={"scope": [name]}).json()[0])[
-                    "status"
-                ] == "processing":
-                    assert time.monotonic() < deadline
-                    time.sleep(0.02)
-                assert state["status"] == expected
+                assert wait_states(api, [name])[0]["status"] == expected
 
 
 def test_delete_and_rebind_while_previous_job_is_running(tmp_path, monkeypatch):
@@ -253,10 +238,7 @@ def test_delete_and_rebind_while_previous_job_is_running(tmp_path, monkeypatch):
             finally:
                 release.set()
             scope = {"scope": ["rebound"]}
-            deadline = time.monotonic() + 6
-            while client.post("/index/status", json=scope).json()[0]["status"] == "processing":
-                assert time.monotonic() < deadline
-                time.sleep(0.02)
+            assert wait_states(client, scope["scope"])[0]["status"] == "ready"
             page = client.post(
                 "/chunks", json=scope, headers={"X-Material-IDs": '["rebound"]'}
             ).json()
@@ -335,3 +317,76 @@ def test_graph_worker_abort_retry_and_scope(tmp_path):
         for _ in range(2):
             assert client.delete("/documents/key").status_code == 204
             assert search("key") == []
+
+
+def test_startup_cleanup_pages_retry_failed_deletions(tmp_path):
+    from litestar import Litestar, delete
+    from litestar.exceptions import HTTPException
+    from litestar.params import FromPath
+    from sqlalchemy import create_engine, text
+
+    db = os.getenv("AK_TEST_DATABASE_URL", f"sqlite:///{tmp_path / 'cleanup.db'}")
+    prefix = uuid.uuid4().hex
+    hashes = [prefix + f"{i:032x}" for i in range(601)]
+    failed, live = hashes[380], hashes[-1]
+    seen = []
+    reject = True
+
+    @delete("/{kind:str}/documents/{digest:str}", status_code=204)
+    async def remove(kind: FromPath[str], digest: FromPath[str]) -> None:
+        nonlocal reject
+        seen.append((kind, digest))
+        if kind == "graph" and digest == failed and reject:
+            reject = False
+            raise HTTPException(status_code=503)
+
+    engine = create_engine(db)
+    bounds = {"first": hashes[0], "last": live, "id": prefix}
+    try:
+        with serve(Litestar([remove])) as endpoint:
+            settings = dict(
+                AK_DATABASE_URL=db,
+                AK_CHUNK_INDEX_URL=endpoint + "/chunks",
+                AK_GRAPH_INDEX_URL=endpoint + "/graph",
+            )
+            with native_server(**settings):
+                pass
+            with engine.begin() as conn:
+                conn.execute(
+                    text("INSERT INTO contents VALUES (:hash,'ready','','[]','')"),
+                    [{"hash": h} for h in hashes],
+                )
+                conn.execute(
+                    text("INSERT INTO bindings VALUES (:id,:hash)"), {"id": prefix, "hash": live}
+                )
+            with (
+                pytest.raises(AssertionError, match="exited on startup"),
+                native_server(**settings),
+            ):
+                pytest.fail("Cleanup failure must stop startup")
+            with engine.connect() as conn:
+                assert (
+                    conn.execute(
+                        text("SELECT COUNT(*) FROM contents WHERE hash=:hash"), {"hash": failed}
+                    ).scalar_one()
+                    == 1
+                )
+            for _ in range(2):
+                with native_server(**settings) as api:
+                    assert api.get(f"/index/status/{live}").json() == {"status": "ready"}
+            assert len(seen) == 1202
+            assert seen.count(("chunks", failed)) == seen.count(("graph", failed)) == 2
+            assert {h for _, h in seen} == set(hashes[:-1])
+            with engine.connect() as conn:
+                assert (
+                    conn.execute(
+                        text("SELECT COUNT(*) FROM contents WHERE hash>=:first AND hash<=:last"),
+                        bounds,
+                    ).scalar_one()
+                    == 1
+                )
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM bindings WHERE id=:id"), bounds)
+            conn.execute(text("DELETE FROM contents WHERE hash>=:first AND hash<=:last"), bounds)
+        engine.dispose()

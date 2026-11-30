@@ -8,6 +8,16 @@ from pathlib import Path
 import httpx
 
 
+def wait_states(client, scope):
+    deadline = time.monotonic() + 8
+    while True:
+        rows = client.post("/index/status", json={"scope": scope}).raise_for_status().json()
+        if all(row["status"] != "processing" for row in rows):
+            return rows
+        assert time.monotonic() < deadline, rows
+        time.sleep(0.01)
+
+
 @contextmanager
 def native_server(name="agent-knowledge", **settings):
     binary = Path(__file__).resolve().parents[1] / "api/target/release" / name

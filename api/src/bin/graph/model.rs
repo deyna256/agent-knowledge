@@ -1,5 +1,5 @@
 use super::{Error, input::Fragment};
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use reqwest::{Client, Url};
 use serde_json::{Value, json};
 use std::{env, time::Duration};
@@ -63,19 +63,10 @@ pub struct Model {
 }
 impl Model {
     pub fn configured() -> Result<Self> {
-        let url = Url::parse(&format!(
+        let url = agent_knowledge::endpoint_url(&format!(
             "{}/chat/completions",
             env::var("AK_LLM_BASE_URL")?.trim_end_matches('/')
         ))?;
-        ensure!(
-            matches!(url.scheme(), "http" | "https")
-                && url.has_host()
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none(),
-            "Invalid model endpoint"
-        );
         Ok(Self {
             client: Client::builder()
                 .timeout(Duration::from_secs(180))

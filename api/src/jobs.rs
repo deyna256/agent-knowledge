@@ -23,8 +23,14 @@ impl Service {
             slots: Semaphore::new(limit),
             writers: DigestLocks::default(),
         });
-        for hash in api.catalog.orphans().await? {
-            api.purge(&hash).await?;
+        let mut after = String::new();
+        loop {
+            let page = api.catalog.orphan_page(&after).await?;
+            let Some(last) = page.last() else { break };
+            after.clone_from(last);
+            for hash in page {
+                api.purge(&hash).await?;
+            }
         }
         Ok(api)
     }

@@ -145,8 +145,10 @@ impl Catalog {
             .bind(hash).fetch_optional(&self.0).await?.is_some())
     }
 
-    pub async fn orphans(&self) -> Result<Vec<String>, sqlx::Error> {
-        sqlx::query_scalar("SELECT hash FROM contents EXCEPT SELECT hash FROM bindings")
+    pub async fn orphan_page(&self, after: &str) -> Result<Vec<String>, sqlx::Error> {
+        // Repeat the lower bound so PostgreSQL does not rescan earlier bindings.
+        sqlx::query_scalar("SELECT c.hash FROM contents c WHERE c.hash > $1 AND NOT EXISTS (SELECT 1 FROM bindings b WHERE b.hash = c.hash AND b.hash > $1) ORDER BY c.hash LIMIT 256")
+            .bind(after)
             .fetch_all(&self.0)
             .await
     }
@@ -213,7 +215,7 @@ mod tests {
         assert!(db.unbind("copy").await?.is_none());
         assert_eq!(db.status_by_hash("hash").await?, None);
         db.forget_orphan("hash").await?;
-        assert!(db.orphans().await?.is_empty());
+        assert!(db.orphan_page("").await?.is_empty());
         Ok(())
     }
 
@@ -234,6 +236,45 @@ mod tests {
         );
         db.finish("hash", &new_job.unwrap(), true).await?;
         assert_eq!(db.states(&["lesson".into()]).await?[0]["status"], "ready");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn orphan_pages_release_the_connection_and_preserve_bindings() -> Result<()> {
+        let db = Catalog::open("sqlite://").await?;
+        let mut tx = db.0.begin().await?;
+        for i in 0..600 {
+            sqlx::query("INSERT INTO contents VALUES ($1,'error','','[]','')")
+                .bind(format!("{i:064x}"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        db.bind("live", &format!("{:064x}", 0)).await?;
+        let mut after = String::new();
+        let mut seen = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let page = db.orphan_page(&after).await?;
+                assert!(page.len() <= 256);
+                let Some(last) = page.last() else { break };
+                after.clone_from(last);
+                for hash in page {
+                    db.forget_orphan(&hash).await?;
+                    seen.push(hash);
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        assert_eq!(
+            seen,
+            (1..600).map(|i| format!("{i:064x}")).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            db.states(&["live".into()]).await?[0]["status"],
+            "processing"
+        );
         Ok(())
     }
 }

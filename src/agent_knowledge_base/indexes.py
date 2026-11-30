@@ -1,6 +1,6 @@
 """Index contracts. All positions are zero-based within the same content hash."""
 
-from collections.abc import Sequence
+from collections.abc import AsyncIterable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -20,9 +20,14 @@ class ChunkHit:
 
 
 class ChunkIndex(Protocol):
-    """Replace/remove are idempotent. Filter by hash before ranking. Reads are thread-safe."""
+    """Read the stream to the end, then commit once. Keep old data on errors or cancellation.
 
-    async def replace(self, sha256: str, fragments: Sequence[Fragment]) -> None: ...
+    Do not collect the whole stream in memory. Number fragments from zero in input order.
+    Repeating a write must give the same result. Filter by hash before ranking.
+    Reads must be thread-safe.
+    """
+
+    async def replace_stream(self, sha256: str, fragments: AsyncIterable[Fragment]) -> None: ...
     def remove(self, sha256: str) -> None: ...
     def chunks(
         self, hashes: Sequence[str], query: str | None, limit: int, offset: int

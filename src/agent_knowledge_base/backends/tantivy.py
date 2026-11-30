@@ -9,6 +9,8 @@ import tantivy as tv
 from ..fragment_stream import from_sequence
 from ..indexes import ChunkHit, Fragment
 
+RERANK_LIMIT = 16
+
 
 class TantivyChunkIndex:
     def __init__(self, path: Path, score: Callable[[str, str], float] | None = None):
@@ -73,11 +75,11 @@ class TantivyChunkIndex:
         if not hashes:
             return []
         score = self.score
-        if query is not None and score is not None and offset < 16:
-            hits = self._search(hashes, query, max(16, offset + limit), 0)
+        if query is not None and score is not None and offset < RERANK_LIMIT:
+            hits = self._search(hashes, query, max(RERANK_LIMIT, offset + limit), 0)
             if len(hits) > 1:
-                hits[:16] = sorted(
-                    hits[:16],
+                hits[:RERANK_LIMIT] = sorted(
+                    hits[:RERANK_LIMIT],
                     key=lambda hit: score(query, hit.text),
                     reverse=True,
                 )

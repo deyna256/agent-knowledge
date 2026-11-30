@@ -1,5 +1,5 @@
-use anyhow::{Result, ensure};
-use reqwest::{Client, RequestBuilder, Url, header};
+use anyhow::{Context, Result};
+use reqwest::{Client, RequestBuilder, header};
 use std::{env, time::Duration};
 
 use crate::payload::Payload;
@@ -11,16 +11,8 @@ pub struct Endpoint {
 
 impl Endpoint {
     pub fn configured(url_key: &str, token_key: &str) -> Result<Self> {
-        let url: Url = env::var(url_key)?.parse()?;
-        ensure!(
-            matches!(url.scheme(), "http" | "https")
-                && url.has_host()
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none(),
-            "invalid index URL in {url_key}"
-        );
+        let url = agent_knowledge::endpoint_url(&env::var(url_key)?)
+            .with_context(|| format!("invalid index URL in {url_key}"))?;
         let mut headers = header::HeaderMap::new();
         if let Ok(token) = env::var(token_key)
             && !token.is_empty()
