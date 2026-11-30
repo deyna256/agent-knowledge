@@ -56,37 +56,49 @@ jobs:
           if not notes:
               raise SystemExit("The changelog entry is empty.")
           image = f"ghcr.io/{os.environ['GITHUB_REPOSITORY'].lower()}:{version}"
-          Path(os.environ["RUNNER_TEMP"], "release.md").write_text(
-              f"{notes}\n\n```sh\ndocker pull {image}\n```\n"
-          )
+          Path(os.environ["RUNNER_TEMP"], "release.md").write_text(f"{notes}\n\n```sh\n")
           with open(os.environ["GITHUB_ENV"], "a") as env:
               print(f"IMAGE={image}", file=env)
           PY
 
-      - name: Publish the versioned API image
+      - name: Publish the catalog and index images
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          if docker pull "$IMAGE" 2>"$RUNNER_TEMP/pull.log"; then
-            revision=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE")
-            if [[ "$revision" != "$GITHUB_SHA" ]]; then
-              echo "::error::The image tag already belongs to a different revision."
-              exit 1
+          for target in catalog chunks graph; do
+            image=$IMAGE
+            if [[ $target != catalog ]]; then image+="-$target"; fi
+            if docker pull "$image" 2>"$RUNNER_TEMP/pull.log"; then
+              revision=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")
+              if [[ $revision != "$GITHUB_SHA" ]]; then
+                echo "::error::$image already belongs to a different revision."
+                exit 1
+              fi
+            else
+              # GHCR can deny a pull before the first package is created.
+              if ! grep -Eiq 'manifest unknown|name unknown|not found|denied' "$RUNNER_TEMP/pull.log"; then
+                cat "$RUNNER_TEMP/pull.log" >&2
+                exit 1
+              fi
+              docker build --platform linux/amd64 --target "$target" \
+                --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+                --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+                --label "org.opencontainers.image.version=${TAG#v}" \
+                --tag "$image" .
+              docker run --rm --network none --entrypoint sh "$image" -ec '
+                test "$(id -u)" = 10001
+                case "$1" in
+                  catalog) test -x /usr/local/bin/agent-knowledge ;;
+                  graph) test -x /usr/local/bin/agent-knowledge-graph && test -s /usr/share/doc/agent-knowledge/MICROSOFT-LICENSE ;;
+                  chunks) test -w /data && test -w /models && /app/.venv/bin/python -c "from agent_knowledge_base.index_service import create_chunks_app" ;;
+                esac
+              ' sh "$target"
+              docker push "$image"
             fi
-            exit 0
-          fi
-          # GHCR can also deny a pull before the first package is created.
-          if ! grep -Eiq 'manifest unknown|name unknown|not found|denied' "$RUNNER_TEMP/pull.log"; then
-            cat "$RUNNER_TEMP/pull.log" >&2
-            exit 1
-          fi
-          docker build --platform linux/amd64 \
-            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            --label "org.opencontainers.image.version=${TAG#v}" \
-            --tag "$IMAGE" .
-          docker push "$IMAGE"
+            echo "docker pull $image" >> "$RUNNER_TEMP/release.md"
+          done
+          echo '```' >> "$RUNNER_TEMP/release.md"
 
       - name: Publish the GitHub Release
         env:

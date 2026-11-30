@@ -64,22 +64,22 @@ uv run towncrier create 42.fixed.md --content 'Keep citations scoped to the sele
 Without an issue, use `+<name>.<type>.md`. Tests and internal refactoring need no fragment.
 Use `just changelog` to preview the next entry.
 
-To publish the API image and a GitHub Release:
+To publish the three images and a GitHub Release:
 
 1. On `main`, align the version in [Cargo.toml](api/Cargo.toml), [pyproject.toml](pyproject.toml)
    and [OpenAPI](api/openapi.json). Refresh the lockfiles if the version changed. Run
    `just changelog` to preview the notes and `just release-notes` to write them to
    [CHANGELOG.md](CHANGELOG.md). Commit the release preparation and push it to `main`.
-2. Tag that commit and push the tag. For version `0.1.0`:
+2. Tag that commit and push the tag. For version `0.1.1`:
 
    ```sh
-   git tag v0.1.0
-   git push origin v0.1.0
+   git tag v0.1.1
+   git push origin v0.1.1
    ```
 
 3. The [release workflow](.github/workflows/release.yml) runs CI on the tagged commit,
-   pushes the Linux/amd64 API image to `ghcr.io/deyna256/agent-knowledge:0.1.0` and
-   publishes the matching changelog entry and pull command on GitHub Releases. A
+   publishes the Linux/amd64 catalog (`0.1.1`), passage index (`0.1.1-chunks`) and graph index
+   (`0.1.1-graph`) in the same GHCR package and lists their pull commands on GitHub Releases. A
    prerelease tag such as `v1.0.0-rc.1` is marked as a prerelease. If a run is
    interrupted, re-run the failed jobs on the same tag. An existing image from that
    commit is reused.
@@ -89,5 +89,5 @@ container package visibility to **Public** in its GitHub package settings after 
 push. If a package was created manually, grant the repository Actions write access to it.
 [GitHub Container registry documentation](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
 
-The Dockerfile packages the API. The index workers run separately. Include the
+The Dockerfile has separate `catalog`, `chunks` and `graph` targets. The default target is the catalog. Include the
 [Microsoft license](api/src/bin/graph/MICROSOFT-LICENSE) when distributing the graph binary.

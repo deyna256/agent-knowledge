@@ -4,6 +4,17 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex, Weak},
 };
+pub fn document_limit() -> Result<usize> {
+    let bytes = std::env::var("AK_MAX_DOCUMENT_BYTES")
+        .unwrap_or_else(|_| "524288000".into())
+        .parse::<usize>()?;
+    ensure!(
+        bytes > 0 && bytes <= isize::MAX as usize / 4,
+        "invalid AK_MAX_DOCUMENT_BYTES"
+    );
+    Ok(bytes)
+}
+
 fn connection_url(input: &str) -> Result<String> {
     if input == "sqlite://" || input == "sqlite:///:memory:" {
         return Ok("sqlite::memory:".into());
