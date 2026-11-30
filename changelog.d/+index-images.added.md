@@ -1,1 +1,0 @@
-The passage and graph indexes are available alongside the catalog as versioned Linux/amd64 containers. Mount `/data` and `/models` on the passage container to preserve its index and model across restarts.

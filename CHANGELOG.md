@@ -2,6 +2,17 @@
 
 <!-- towncrier release notes start -->
 
+## [0.1.1] - 2026-11-30
+
+### Added
+
+- The passage and graph indexes are available alongside the catalog as versioned Linux/amd64 containers. Mount `/data` and `/models` on the passage container to preserve its index and model across restarts.
+
+### Changed
+
+- The API and indexes accept a configurable Markdown document size, defaulting to 500 MiB. Set `AK_MAX_DOCUMENT_BYTES` on all three services.
+
+
 ## [0.1.0] - 2026-11-29
 
 ### Added
