@@ -86,6 +86,9 @@ def open_chunks() -> ChunkIndex:
 
 
 def create_chunks_app(factory: Callable[[], ChunkIndex] = open_chunks) -> Litestar:
+    document_limit = int(os.getenv("AK_MAX_DOCUMENT_BYTES", "524288000"))
+    if document_limit < 1:
+        raise ValueError("AK_MAX_DOCUMENT_BYTES must be positive")
     token = os.getenv("AK_INDEX_TOKEN")
 
     async def authenticate(request: Request) -> None:
@@ -108,5 +111,5 @@ def create_chunks_app(factory: Callable[[], ChunkIndex] = open_chunks) -> Litest
         [replace, remove, search],
         lifespan=[lifespan],
         before_request=authenticate,
-        request_max_body_size=64 * 1024**2,
+        request_max_body_size=document_limit * 4,
     )

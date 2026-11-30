@@ -142,6 +142,7 @@ def test_file_limit_through_http(tmp_path, monkeypatch):
     monkeypatch.setenv("AK_DATABASE_URL", db)
     monkeypatch.setenv("AK_SOURCES_DIR", str(tmp_path))
     monkeypatch.setenv("AK_MAX_CONCURRENT_FILES", "2")
+    monkeypatch.setenv("AK_MAX_DOCUMENT_BYTES", "64")
     from concurrent.futures import ThreadPoolExecutor
 
     two_active, release = Event(), Event()
@@ -204,6 +205,15 @@ def test_file_limit_through_http(tmp_path, monkeypatch):
                 assert time.monotonic() < deadline, rows
                 time.sleep(0.02)
             assert sorted(reads) == sorted(extracted) == ["one", "three", "two"]
+            for name, expected in [("a" * 64, "ready"), ("a" * 65, "error")]:
+                upload(name, name)
+                deadline = time.monotonic() + 8
+                while (state := api.post("/index/status", json={"scope": [name]}).json()[0])[
+                    "status"
+                ] == "processing":
+                    assert time.monotonic() < deadline
+                    time.sleep(0.02)
+                assert state["status"] == expected
 
 
 def test_delete_and_rebind_while_previous_job_is_running(tmp_path, monkeypatch):

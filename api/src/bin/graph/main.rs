@@ -56,6 +56,7 @@ struct Graph {
     model: Arc<Model>,
     bpe: tiktoken_rs::CoreBPE,
     slots: Semaphore,
+    payload_limit: usize,
     writers: DigestLocks,
 }
 type App = Arc<Graph>;
@@ -96,7 +97,7 @@ async fn replace(
     while let Some(frame) = frames.next().await {
         let frame = frame.map_err(|_| Error::Input)?;
         size = size.checked_add(frame.len()).ok_or(Error::Large)?;
-        if size > 64 * 1024 * 1024 {
+        if size > g.payload_limit {
             return Err(Error::Large);
         }
         let mut bytes = frame.iter();
@@ -150,6 +151,7 @@ async fn main() -> Result<()> {
         "invalid file concurrency"
     );
     let app = Arc::new(Graph {
+        payload_limit: agent_knowledge::document_limit()? * 4,
         db: store::open(&env::var("AK_GRAPH_DATABASE_URL")?).await?,
         model: Arc::new(Model::configured()?),
         bpe: tiktoken_rs::o200k_base()?,

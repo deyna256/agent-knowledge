@@ -2,8 +2,7 @@
 
 Index Markdown once. An agent can explore a knowledge graph, open the passage supporting a relationship, or search the text directly. The calling application owns originals, revisions and permissions.
 
-Released API images use the version tag `ghcr.io/deyna256/agent-knowledge:<version>`
-(Linux/amd64). Each release includes its exact pull command. [GitHub Releases](https://github.com/deyna256/agent-knowledge/releases)
+Each Linux/amd64 release publishes three images in the public `ghcr.io/deyna256/agent-knowledge` package. The catalog uses the version tag, the passage index uses `<version>-chunks` and the graph index uses `<version>-graph`. All run as UID/GID 10001. Each release lists the exact pull commands. [GitHub Releases](https://github.com/deyna256/agent-knowledge/releases)
 
 ## Run the API
 
@@ -15,6 +14,7 @@ The Rust server exposes HTTP and MCP from one binary. Supply a SQLite or Postgre
 | `AK_CHUNK_INDEX_URL` | Base HTTP(S) URL of the passage index |
 | `AK_GRAPH_INDEX_URL` | Base HTTP(S) URL of the graph index |
 | `AK_CHUNK_INDEX_TOKEN`, `AK_GRAPH_INDEX_TOKEN` | Optional bearer credentials, scoped to each endpoint |
+| `AK_MAX_DOCUMENT_BYTES` | Maximum Markdown size in bytes (default 524288000, 500 MiB). Set the same value on the API and both indexes. |
 | `AK_MAX_CONCURRENT_FILES` | Maximum distinct files indexed at once (positive integer, default 1) |
 | `AK_SOURCE_ORIGIN` | Optional trusted origin for remote Markdown |
 
@@ -54,7 +54,7 @@ Reusing an ID for different bytes returns `409`. Remove its old binding with
 
 ## Run the supplied indexes
 
-These commands run on the operator's machines from a source checkout. Bind to a private interface or put the endpoints behind an authenticated proxy. Each server accepts an optional `AK_INDEX_TOKEN` matching its bearer token in the API configuration.
+The container endpoints listen on ports 8767 (passages) and 8768 (graph). Mount persistent volumes at `/data` and `/models` on the passage container for the index and downloaded model. The commands below run from a source checkout. Bind to a private interface or put the endpoints behind an authenticated proxy. Each server accepts an optional `AK_INDEX_TOKEN` matching its bearer token in the API configuration.
 
 **Chunk service.** On Linux x86-64 with AVX2, set `AK_INDEX_DIR` to a persistent directory. The service stores its Tantivy index under `$AK_INDEX_DIR/tantivy`. Optionally set `AK_MODEL_DIR` for the downloaded mMARCO weights. BM25 selects candidates and mMARCO reranks the first 16, reading embedding rows on demand.
 
@@ -90,6 +90,6 @@ Each base URL exposes the following operations. A successful write acknowledges 
 | `POST /search` on chunk index | `{hashes, query, limit, offset}` | Array of `{sha256, position, text, section}` |
 | `POST /search` on graph index | `{hashes, node, limit, offset}` | Array of `{source, target, description, sha256, first, last}` |
 
-Positions are zero-based. Graph evidence covers both endpoints of the fragment range. An entity has a null target. A null query returns reading order within each document, and a null node returns the graph overview. Both indexes filter by the supplied hashes before ranking or paging. The supplied servers accept up to 64 MiB of serialized fragments per request.
+Positions are zero-based. Graph evidence covers both endpoints of the fragment range. An entity has a null target. A null query returns reading order within each document, and a null node returns the graph overview. Both indexes filter by the supplied hashes before ranking or paging. The supplied servers accept up to four times the configured Markdown limit in serialized fragments per request.
 
 Clients use HTTP or MCP. See [ARCHITECTURE.md](ARCHITECTURE.md), [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).

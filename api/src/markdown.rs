@@ -200,9 +200,7 @@ fn fragments(text: &str, emit: &mut dyn FnMut(Fragment) -> Result<()>) -> Result
     Ok(())
 }
 
-pub const SOURCE_LIMIT: u64 = 16 * 1024 * 1024;
-
-pub fn local_bytes(root: &Path, source: &str) -> Result<Vec<u8>> {
+pub fn local_bytes(root: &Path, source: &str, limit: usize) -> Result<Vec<u8>> {
     let root = root.canonicalize()?;
     let path = root.join(source).canonicalize()?;
     ensure!(
@@ -211,10 +209,10 @@ pub fn local_bytes(root: &Path, source: &str) -> Result<Vec<u8>> {
     );
     let file = File::open(path)?;
     let length = file.metadata()?.len();
-    ensure!(length <= SOURCE_LIMIT, "file too large");
+    ensure!(length <= limit as u64, "file too large");
     let mut bytes = Vec::with_capacity(length as usize + 1);
-    file.take(SOURCE_LIMIT + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= SOURCE_LIMIT as usize, "file too large");
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= limit, "file too large");
     Ok(bytes)
 }
 
@@ -282,14 +280,15 @@ mod tests {
         std::fs::create_dir(&root)?;
         let outside = temp.path().join("private.md");
         std::fs::write(&outside, "secret")?;
-        assert!(local_bytes(&root, "../private.md").is_err());
+        assert!(local_bytes(&root, "../private.md", 8).is_err());
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(outside, root.join("link.md"))?;
-            assert!(local_bytes(&root, "link.md").is_err());
+            assert!(local_bytes(&root, "link.md", 8).is_err());
         }
-        File::create(root.join("big.md"))?.set_len(SOURCE_LIMIT + 1)?;
-        assert!(local_bytes(&root, "big.md").is_err());
+        File::create(root.join("big.md"))?.set_len(9)?;
+        assert!(local_bytes(&root, "big.md", 8).is_err());
+        assert_eq!(local_bytes(&root, "big.md", 9)?.len(), 9);
         let data = [0xff];
         assert!(write_verified(&data, &format!("{:x}", Sha256::digest(data)), Vec::new()).is_err());
         Ok(())

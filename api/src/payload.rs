@@ -6,7 +6,7 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-// The index services accept up to 64 MiB per replacement, including section paths.
+// Serialized fragments repeat section paths.
 struct LimitedFile<'a> {
     file: &'a mut std::fs::File,
     remaining: usize,
@@ -17,7 +17,7 @@ impl Write for LimitedFile<'_> {
         if bytes.len() > self.remaining {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "index payload exceeds 64 MiB",
+                "index payload exceeds configured limit",
             ));
         }
         let n = self.file.write(bytes)?;
@@ -32,14 +32,14 @@ impl Write for LimitedFile<'_> {
 pub struct Payload(NamedTempFile);
 
 impl Payload {
-    pub fn prepare(bytes: &[u8], digest: &str) -> Result<Self> {
+    pub fn prepare(bytes: &[u8], digest: &str, limit: usize) -> Result<Self> {
         let mut file = NamedTempFile::new()?;
         {
             let mut out = BufWriter::with_capacity(
                 64 * 1024,
                 LimitedFile {
                     file: file.as_file_mut(),
-                    remaining: 64 * 1024 * 1024,
+                    remaining: limit,
                 },
             );
             markdown::write_verified(bytes, digest, &mut out)?;
@@ -95,8 +95,8 @@ mod tests {
         let source = dir.path().join("lesson.md");
         std::fs::write(&source, "# Section\n\nOriginal text.")?;
         let digest = format!("{:x}", Sha256::digest(std::fs::read(&source)?));
-        assert!(Payload::prepare(&std::fs::read(&source)?, "wrong").is_err());
-        let payload = Payload::prepare(&std::fs::read(&source)?, &digest)?;
+        assert!(Payload::prepare(&std::fs::read(&source)?, "wrong", 1024).is_err());
+        let payload = Payload::prepare(&std::fs::read(&source)?, &digest, 1024)?;
         let path = payload.0.path().to_owned();
         std::fs::remove_file(source)?;
         let received = Arc::new(Mutex::new(Vec::new()));

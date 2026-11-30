@@ -7,3 +7,11 @@ api/*
 !api/openapi.json
 !api/src/
 !api/src/**
+!src/
+!src/**
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+**/__pycache__/
+*.pyc
