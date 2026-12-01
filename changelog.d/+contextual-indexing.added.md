@@ -1,1 +1,0 @@
-Accept optional relevance context for graph extraction, isolate contextual variants while preserving source citations and legacy general indexing, and emit correlated structured indexing, retry, failure and recovery events across catalog, graph and passage services.

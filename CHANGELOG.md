@@ -2,6 +2,17 @@
 
 <!-- towncrier release notes start -->
 
+## [0.4.0] - 2026-12-02
+
+### Added
+
+- Accept optional relevance context for graph extraction, isolate contextual variants while preserving source citations and legacy general indexing, and emit correlated structured indexing, retry, failure and recovery events across catalog, graph and passage services.
+
+### Fixed
+
+- Preserve safe upstream HTTP status and transport failure categories in correlated graph and passage request events, including failures before a worker can log the request.
+
+
 ## [0.3.0] - 2026-12-01
 
 ### Added
