@@ -3,6 +3,7 @@ use reqwest::{Client, RequestBuilder, header};
 use std::{env, time::Duration};
 
 use crate::payload::Payload;
+use agent_knowledge::context::IndexContext;
 use agent_knowledge::diagnostics::{DiagnosticPage, GraphReport, IndexReport, IndexState, Reason};
 
 pub struct Endpoint {
@@ -38,8 +39,10 @@ impl Endpoint {
         format!("{}/documents/{digest}", self.base)
     }
 
-    pub async fn replace(&self, digest: &str, payload: &Payload) -> Result<()> {
-        payload.replace(&self.http, &self.document(digest)).await
+    pub async fn replace(&self, digest: &str, payload: &Payload, job: &str) -> Result<()> {
+        payload
+            .replace(&self.http, &self.document(digest), Some(job))
+            .await
     }
 
     pub async fn diagnostics(
@@ -75,16 +78,26 @@ impl Endpoint {
         digest: &str,
         job: &str,
         payload: &Payload,
+        context: &IndexContext,
     ) -> Result<GraphReport> {
+        let encoded = context.encoded();
+        let expected = context.hash();
         for attempt in 0..2 {
             let terminal = match payload
-                .send(&self.http, &self.document(digest), Some(job))
+                .send(
+                    &self.http,
+                    &self.document(digest),
+                    Some(job),
+                    encoded.as_deref(),
+                )
                 .await
             {
                 Ok(response) if response.status() == reqwest::StatusCode::NO_CONTENT => {
+                    anyhow::ensure!(expected.is_none(), Reason::ContextMismatch);
                     // Legacy adapter acknowledged replacement without coverage telemetry.
                     return Ok(GraphReport {
                         job: job.into(),
+                        context_hash: None,
                         result: IndexReport {
                             state: IndexState::Complete,
                             ..IndexReport::default()
@@ -96,6 +109,7 @@ impl Endpoint {
                         && report.valid(job)
                         && report.result.state != IndexState::Processing
                     {
+                        anyhow::ensure!(report.context_hash == expected, Reason::ContextMismatch);
                         return Ok(report);
                     }
                     None
@@ -119,6 +133,10 @@ impl Endpoint {
             if let Ok(Some(page)) = self.diagnostics(digest, job, None).await
                 && page.report.result.state != IndexState::Processing
             {
+                anyhow::ensure!(
+                    page.report.context_hash == expected,
+                    Reason::ContextMismatch
+                );
                 return Ok(page.report);
             }
             if let Some(reason) = terminal {

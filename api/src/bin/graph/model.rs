@@ -1,5 +1,7 @@
 use super::input::Fragment;
+use agent_knowledge::context::IndexContext;
 use agent_knowledge::diagnostics::Reason;
+use agent_knowledge::events;
 use anyhow::Result;
 use reqwest::{Client, Url};
 use serde_json::{Value, json};
@@ -110,7 +112,33 @@ impl Model {
             prompt: PROMPT.replace("{entity_types}", TYPES),
         })
     }
-    pub async fn extract(&self, w: Window) -> Outcome {
+    fn messages(&self, passage: &str, context: &IndexContext, repair: Option<&str>) -> Value {
+        let prompt = match context.text() {
+            Some(text) => format!(
+                "{}\n{}{}",
+                self.prompt,
+                include_str!("context_prompt.txt"),
+                serde_json::to_string(text).expect("context serializes")
+            ),
+            None => self.prompt.clone(),
+        };
+        let mut messages = vec![
+            json!({"role":"system","content":prompt}),
+            json!({"role":"user","content":passage}),
+        ];
+        if let Some(reason) = repair {
+            messages.push(json!({"role":"user","content":format!("Application validation failed: {reason} Regenerate the entire extraction according to the system instructions.")}));
+        }
+        json!(messages)
+    }
+
+    pub async fn extract(
+        &self,
+        w: Window,
+        context: &IndexContext,
+        job: &str,
+        storage_key: &str,
+    ) -> Outcome {
         let finish = |facts, attempts| Outcome {
             first: w.first,
             last: w.last,
@@ -122,10 +150,8 @@ impl Model {
         } else {
             format!("{}\n\n{}", w.section, w.text)
         };
-        let mut request = json!({"model":self.name,"messages":[
-            {"role":"system","content":self.prompt},
-            {"role":"user","content":passage}
-        ]});
+        let mut request =
+            json!({"model":self.name,"messages":self.messages(&passage, context, None)});
         for attempt in 0..3 {
             match self
                 .client
@@ -144,6 +170,12 @@ impl Model {
                                 .is_some_and(|s| !s.trim().is_empty())
                                 || choice["finish_reason"] == "content_filter"
                             {
+                                events::emit(
+                                    "knowledge-graph",
+                                    "warn",
+                                    "graph.attempt_failed",
+                                    json!({"storage_key":storage_key,"job_id":job,"stage":"model","first":w.first,"last":w.last,"attempt":attempt+1,"reason":"model_refused"}),
+                                );
                                 return finish(Err(Reason::ModelRefused), attempt + 1);
                             }
                             if choice["finish_reason"] != "stop" {
@@ -159,24 +191,44 @@ impl Model {
                     match parsed {
                         Ok(facts) => return finish(Ok(facts), attempt + 1),
                         Err(reason) => {
+                            events::emit(
+                                "knowledge-graph",
+                                "warn",
+                                "graph.attempt_failed",
+                                json!({"storage_key":storage_key,"job_id":job,"stage":"validation","first":w.first,"last":w.last,"attempt":attempt+1,"reason":"invalid_output","validation":reason,"retrying":attempt < 2}),
+                            );
                             if attempt == 2 {
                                 return finish(Err(Reason::InvalidOutput), attempt + 1);
                             }
-                            request["messages"] = json!([
-                                {"role":"system","content":self.prompt},
-                                {"role":"user","content":passage},
-                                {"role":"user","content":format!(
-                                    "Application validation failed: {reason} Regenerate the entire extraction according to the system instructions."
-                                )}
-                            ]);
+                            request["messages"] = self.messages(&passage, context, Some(reason));
                         }
                     }
                 }
                 Ok(r) if !matches!(r.status().as_u16(), 408 | 409 | 429 | 500..=599) => {
+                    events::emit(
+                        "knowledge-graph",
+                        "error",
+                        "graph.attempt_failed",
+                        json!({"storage_key":storage_key,"job_id":job,"stage":"model","first":w.first,"last":w.last,"attempt":attempt+1,"reason":"model_configuration","http_status":r.status().as_u16(),"retrying":false}),
+                    );
                     return finish(Err(Reason::ModelConfiguration), attempt + 1);
                 }
-                _ if attempt == 2 => return finish(Err(Reason::ModelUnavailable), attempt + 1),
-                _ => tokio::time::sleep(Duration::from_secs(1 << attempt)).await,
+                response => {
+                    let (status, transport) = match &response {
+                        Ok(r) => (Some(r.status().as_u16()), None),
+                        Err(error) => (None, Some(events::transport(error))),
+                    };
+                    events::emit(
+                        "knowledge-graph",
+                        "warn",
+                        "graph.attempt_failed",
+                        json!({"storage_key":storage_key,"job_id":job,"stage":"model","first":w.first,"last":w.last,"attempt":attempt+1,"reason":"model_unavailable","http_status":status,"transport":transport,"retrying":attempt < 2}),
+                    );
+                    if attempt == 2 {
+                        return finish(Err(Reason::ModelUnavailable), attempt + 1);
+                    }
+                    tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                }
             }
         }
         unreachable!()

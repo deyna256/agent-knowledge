@@ -1,8 +1,10 @@
 """Private HTTP server for the passage index."""
 
 import asyncio
+import logging
 import os
 import secrets
+import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -16,6 +18,9 @@ from litestar.params import FromPath, JSONBody
 from .fragment_stream import InvalidFragments, fragments
 from .index_wire import ChunkBody, chunk_body
 from .indexes import ChunkIndex
+from .logging import configuration
+
+logger = logging.getLogger("agent_knowledge.chunks")
 
 
 @dataclass
@@ -48,21 +53,79 @@ class FragmentUpload(Operation):
 
 @put("/documents/{digest:str}", status_code=204, operation_class=FragmentUpload)
 async def replace(digest: FromPath[str], request: Request) -> None:
+    started = time.monotonic()
+    count = 0
+    fields = {
+        "storage_key": digest,
+        "job_id": request.headers.get("X-Index-Job"),
+        "stage": "chunks",
+    }
+    logger.info("chunks.started", extra={"fields": fields})
     async with request.app.state.writer:
         index = request.app.state.index
         rows = fragments(request.stream())
+
+        async def counted():
+            nonlocal count
+            async for row in rows:
+                count += 1
+                yield row
+
+        stream = counted()
         try:
-            await index.replace_stream(digest, rows)
-        except InvalidFragments as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            await index.replace_stream(digest, stream)
+        except Exception as exc:
+            logger.error(
+                "chunks.failed",
+                extra={
+                    "fields": {
+                        **fields,
+                        "reason": "invalid_fragments"
+                        if isinstance(exc, InvalidFragments)
+                        else "storage",
+                        "error_type": type(exc).__name__,
+                        "fragments": count,
+                        "elapsed_ms": round((time.monotonic() - started) * 1000),
+                    }
+                },
+            )
+            if isinstance(exc, InvalidFragments):
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise
+        else:
+            logger.info(
+                "chunks.replaced",
+                extra={
+                    "fields": {
+                        **fields,
+                        "fragments": count,
+                        "elapsed_ms": round((time.monotonic() - started) * 1000),
+                    }
+                },
+            )
         finally:
+            await stream.aclose()
             await rows.aclose()
 
 
 @delete("/documents/{digest:str}", status_code=204)
 async def remove(digest: FromPath[str], request: Request) -> None:
     async with request.app.state.writer:
-        request.app.state.index.remove(digest)
+        try:
+            request.app.state.index.remove(digest)
+        except Exception as exc:
+            logger.error(
+                "chunks.remove_failed",
+                extra={
+                    "fields": {
+                        "storage_key": digest,
+                        "stage": "cleanup",
+                        "error_type": type(exc).__name__,
+                    }
+                },
+            )
+            raise
+        logger.info("chunks.removed", extra={"fields": {"storage_key": digest, "stage": "cleanup"}})
 
 
 @post("/search", status_code=200)
@@ -95,7 +158,14 @@ def create_chunks_app(factory: Callable[[], ChunkIndex] = open_chunks) -> Litest
 
     @asynccontextmanager
     async def lifespan(app: Litestar):
-        app.state.index = factory()
+        try:
+            app.state.index = factory()
+        except Exception as exc:
+            logger.error(
+                "service.start_failed", extra={"fields": {"error_type": type(exc).__name__}}
+            )
+            raise
+        logger.info("service.started")
         app.state.writer = asyncio.Lock()
         try:
             if not callable(getattr(app.state.index, "replace_stream", None)):
@@ -110,4 +180,5 @@ def create_chunks_app(factory: Callable[[], ChunkIndex] = open_chunks) -> Litest
         lifespan=[lifespan],
         before_request=authenticate,
         request_max_body_size=document_limit * 4,
+        logging_config=configuration(),
     )

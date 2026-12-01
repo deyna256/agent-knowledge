@@ -14,6 +14,7 @@ pub enum Reason {
     Index,
     Storage,
     Input,
+    ContextMismatch,
     Interrupted,
     AllWindowsFailed,
     NoUsableFacts,
@@ -101,6 +102,8 @@ impl Default for IndexReport {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct GraphReport {
     pub job: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_hash: Option<String>,
     #[serde(flatten)]
     pub result: IndexReport,
 }
@@ -109,6 +112,7 @@ impl GraphReport {
     pub fn started(job: String) -> Self {
         Self {
             job,
+            context_hash: None,
             result: IndexReport {
                 state: IndexState::Processing,
                 reason: None,

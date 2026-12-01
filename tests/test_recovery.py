@@ -277,7 +277,7 @@ def test_known_legacy_failed_job_is_recovered_without_reindexing(indexes, chunk_
     )
     with sqlite3.connect(db) as connection:
         connection.execute(
-            "INSERT INTO contents VALUES (?,?,?,?,?)",
+            "INSERT INTO contents(hash,state,job,issues,updated) VALUES (?,?,?,?,?)",
             (digest, "error", job, "[]", "2026-12-01T00:00:00Z"),
         )
         connection.execute("INSERT INTO bindings VALUES ('lesson',?)", (digest,))

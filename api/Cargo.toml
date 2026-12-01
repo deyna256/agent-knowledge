@@ -7,6 +7,7 @@ default-run = "agent-knowledge"
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 axum = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread","macros","sync","time","net","fs"] }
 rmcp = { version = "3.12", default-features = false, features = ["server", "transport-streamable-http-server"] }

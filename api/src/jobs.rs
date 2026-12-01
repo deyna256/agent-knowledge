@@ -1,11 +1,15 @@
 use crate::payload::Payload;
 use crate::{App, Error, catalog::Catalog, endpoint::Endpoint, sources::Sources};
+use agent_knowledge::context::IndexContext;
+use agent_knowledge::events;
 use agent_knowledge::{
     DigestLocks,
     diagnostics::{Diagnostics, IndexState, Reason, Stage},
 };
 use anyhow::Result;
+use serde_json::json;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::Semaphore;
 
 pub struct Service {
@@ -51,19 +55,46 @@ impl Service {
         Ok(api)
     }
 
-    pub async fn index(self: App, hash: String, job: String, source: String) {
+    pub async fn index(
+        self: App,
+        hash: String,
+        job: String,
+        source: String,
+        source_hash: String,
+        context: IndexContext,
+    ) {
+        let queued = Instant::now();
         let _slot = self.slots.acquire().await.expect("open file slots");
         let lock = self.writers.for_digest(&hash);
         let _writer = lock.lock().await;
+        let started = Instant::now();
+        events::emit(
+            "agent-knowledge",
+            "info",
+            "index.started",
+            json!({"index_key":hash,"source_sha256":source_hash,"job_id":job,"queue_ms":queued.elapsed().as_millis(),"contextual":context.text().is_some()}),
+        );
         let mut report = Diagnostics::queued(job.clone());
         let result = match self.catalog.current(&hash, &job).await {
-            Ok(false) => return,
+            Ok(false) => {
+                events::emit(
+                    "agent-knowledge",
+                    "info",
+                    "index.superseded",
+                    json!({"index_key":hash,"job_id":job}),
+                );
+                return;
+            }
             Err(error) => Err(error.into()),
             Ok(true) => match self.prepare(&hash, &job).await {
-                Ok(()) => self.build(&hash, &job, source, &mut report).await,
+                Ok(()) => {
+                    self.build(&hash, &job, source, source_hash, &context, &mut report)
+                        .await
+                }
                 Err(error) => Err(error),
             },
         };
+        let last_stage = report.stage;
         let state = match result {
             Ok(()) => {
                 report.stage = Stage::Done;
@@ -95,11 +126,37 @@ impl Service {
             }
         };
         let saved = self.catalog.save(&hash, &report, Some(state)).await;
+        let published = matches!(saved, Ok(true));
+        events::emit(
+            "agent-knowledge",
+            if matches!(saved, Ok(false)) {
+                "info"
+            } else if state == "error" || !published {
+                "error"
+            } else if state == "partial" {
+                "warn"
+            } else {
+                "info"
+            },
+            if matches!(saved, Ok(false)) {
+                "index.superseded"
+            } else if state == "error" || !published {
+                "index.failed"
+            } else {
+                "index.finished"
+            },
+            json!({"index_key":hash,"job_id":job,"stage":last_stage,"status":state,"published":published,"reason":report.reason,"elapsed_ms":started.elapsed().as_millis(),"windows":report.indexes.graph.windows}),
+        );
         if matches!(state, "ready" | "partial") && matches!(saved, Ok(true)) {
             return;
         }
         if saved.is_err() {
-            eprintln!("failed to record indexing result");
+            events::emit(
+                "agent-knowledge",
+                "error",
+                "index.persistence_failed",
+                json!({"index_key":hash,"job_id":job,"stage":last_stage}),
+            );
         }
         match self.catalog.generations(&hash).await {
             Ok(rows) => {
@@ -111,11 +168,21 @@ impl Service {
                             .await
                             .is_err()
                     {
-                        eprintln!("index recovery pending");
+                        events::emit(
+                            "agent-knowledge",
+                            "error",
+                            "index.recovery_failed",
+                            json!({"index_key":hash,"job_id":job}),
+                        );
                     }
                 }
             }
-            Err(_) => eprintln!("index recovery pending"),
+            Err(_) => events::emit(
+                "agent-knowledge",
+                "error",
+                "index.recovery_failed",
+                json!({"index_key":hash,"job_id":job,"reason":"catalog"}),
+            ),
         }
     }
 
@@ -160,6 +227,12 @@ impl Service {
             self.catalog.save(hash, &report, Some("error")).await?;
         }
         self.catalog.recovered(hash, job).await?;
+        events::emit(
+            "agent-knowledge",
+            "info",
+            "index.recovered",
+            json!({"index_key":hash,"job_id":job,"storage_key":key,"chunks_removed":chunks}),
+        );
         Ok(())
     }
 
@@ -183,25 +256,49 @@ impl Service {
         hash: &str,
         job: &str,
         source: String,
+        source_hash: String,
+        context: &IndexContext,
         report: &mut Diagnostics,
     ) -> Result<()> {
         if !self.catalog.current(hash, job).await? {
             return Ok(());
         }
+        let mut stage_started = Instant::now();
         report.stage = Stage::Source;
+        events::emit(
+            "agent-knowledge",
+            "info",
+            "index.stage_started",
+            json!({"index_key":hash,"job_id":job,"stage":"source"}),
+        );
         self.catalog.save(hash, report, None).await?;
         let snapshot = self
             .sources
-            .prepare(source, hash.to_owned())
+            .prepare(source, source_hash)
             .await
             .map_err(|error| {
+                let http = error.downcast_ref::<reqwest::Error>();
+                events::emit("agent-knowledge", "error", "source.failed", json!({"index_key":hash,"job_id":job,"stage":"source","reason":error.downcast_ref::<Reason>(),"transport":http.map(events::transport),"http_status":http.and_then(|e| e.status()).map(|s| s.as_u16()),"elapsed_ms":stage_started.elapsed().as_millis()}));
                 if error.downcast_ref::<Reason>().is_some() {
                     error
                 } else {
                     anyhow::Error::from(Reason::Source)
                 }
             })?;
+        events::emit(
+            "agent-knowledge",
+            "info",
+            "index.stage_finished",
+            json!({"index_key":hash,"job_id":job,"stage":"source","elapsed_ms":stage_started.elapsed().as_millis()}),
+        );
+        stage_started = Instant::now();
         report.stage = Stage::Parsing;
+        events::emit(
+            "agent-knowledge",
+            "info",
+            "index.stage_started",
+            json!({"index_key":hash,"job_id":job,"stage":"parsing"}),
+        );
         self.catalog.save(hash, report, None).await?;
         let limit = agent_knowledge::document_limit()?
             .checked_mul(4)
@@ -219,11 +316,27 @@ impl Service {
         if !self.catalog.current(hash, job).await? {
             return Ok(());
         }
+        events::emit(
+            "agent-knowledge",
+            "info",
+            "index.stage_finished",
+            json!({"index_key":hash,"job_id":job,"stage":"parsing","elapsed_ms":stage_started.elapsed().as_millis()}),
+        );
         let key = self.catalog.start_generation(hash, job).await?;
+        stage_started = Instant::now();
         report.stage = Stage::Graph;
+        events::emit(
+            "agent-knowledge",
+            "info",
+            "index.stage_started",
+            json!({"index_key":hash,"job_id":job,"stage":"graph"}),
+        );
         report.indexes.graph.state = IndexState::Processing;
         self.catalog.save(hash, report, None).await?;
-        let graph = self.graph.replace_graph(&key, job, &payload).await?;
+        let graph = self
+            .graph
+            .replace_graph(&key, job, &payload, context)
+            .await?;
         report.indexes.graph = graph.result;
         self.catalog.save(hash, report, None).await?;
         if report.indexes.graph.state == IndexState::Error {
@@ -232,14 +345,33 @@ impl Service {
         if !self.catalog.current(hash, job).await? {
             return Ok(());
         }
+        events::emit(
+            "agent-knowledge",
+            "info",
+            "index.stage_finished",
+            json!({"index_key":hash,"job_id":job,"storage_key":key,"stage":"graph","elapsed_ms":stage_started.elapsed().as_millis(),"state":report.indexes.graph.state}),
+        );
+        stage_started = Instant::now();
         report.stage = Stage::Chunks;
+        events::emit(
+            "agent-knowledge",
+            "info",
+            "index.stage_started",
+            json!({"index_key":hash,"job_id":job,"stage":"chunks"}),
+        );
         report.indexes.chunks.state = IndexState::Processing;
         self.catalog.save(hash, report, None).await?;
         self.chunks
-            .replace(&key, &payload)
+            .replace(&key, &payload, job)
             .await
             .map_err(|_| anyhow::Error::from(Reason::Index))?;
         report.indexes.chunks.state = IndexState::Complete;
+        events::emit(
+            "agent-knowledge",
+            "info",
+            "index.stage_finished",
+            json!({"index_key":hash,"job_id":job,"storage_key":key,"stage":"chunks","elapsed_ms":stage_started.elapsed().as_millis()}),
+        );
         Ok(())
     }
 
@@ -249,8 +381,10 @@ impl Service {
         for row in &mut rows {
             if row["diagnostics"]["stage"] == "graph"
                 && row["status"] == "processing"
-                && let (Some(hash), Some(job)) =
-                    (row["sha256"].as_str(), row["diagnostics"]["job"].as_str())
+                && let (Some(hash), Some(job)) = (
+                    row["index_key"].as_str(),
+                    row["diagnostics"]["job"].as_str(),
+                )
             {
                 let key = (hash.to_owned(), job.to_owned());
                 if !snapshots.contains_key(&key) {
@@ -284,7 +418,12 @@ impl Service {
         tokio::spawn(async move {
             let _guard = lock.lock().await;
             if self.purge(&hash).await.is_err() {
-                eprintln!("index cleanup pending");
+                events::emit(
+                    "agent-knowledge",
+                    "error",
+                    "index.cleanup_failed",
+                    json!({"index_key":hash}),
+                );
             }
         });
         Ok(())
@@ -304,6 +443,12 @@ impl Service {
             self.chunks.remove(hash).await?;
             self.graph.remove(hash).await?;
             self.catalog.forget_orphan(hash).await?;
+            events::emit(
+                "agent-knowledge",
+                "info",
+                "index.cleaned",
+                json!({"index_key":hash}),
+            );
         }
         Ok(())
     }

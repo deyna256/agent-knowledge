@@ -386,7 +386,7 @@ def test_legacy_rows_preserve_unknown_diagnostics(tmp_path):
         for number, state in enumerate(("ready", "error"), 1):
             digest = str(number) * 64
             connection.execute(
-                "INSERT INTO contents VALUES (?,?,?,?,?)",
+                "INSERT INTO contents(hash,state,job,issues,updated) VALUES (?,?,?,?,?)",
                 (digest, state, uuid.uuid4().hex, "[]", "2026-12-01T00:00:00Z"),
             )
             connection.execute("INSERT INTO bindings VALUES (?,?)", (state, digest))

@@ -152,7 +152,9 @@ async def test_load_existing_catalog_without_original(tmp_path, monkeypatch):
             "CREATE TABLE IF NOT EXISTS bindings (id VARCHAR PRIMARY KEY, hash VARCHAR(64) REFERENCES contents(hash))"
         )
         conn.execute(
-            text("INSERT INTO contents VALUES (:hash, 'ready', 'job', '[]', 't0')"),
+            text(
+                "INSERT INTO contents(hash,state,job,issues,updated) VALUES (:hash, 'ready', 'job', '[]', 't0')"
+            ),
             {"hash": digest},
         )
         conn.execute(text("INSERT INTO bindings VALUES ('prior', :hash)"), {"hash": digest})

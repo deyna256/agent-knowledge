@@ -60,7 +60,7 @@
             }
           },
           "409": {
-            "description": "Material ID is already bound to another digest"
+            "description": "Material ID is already bound to another source or context"
           }
         },
         "deprecated": false
@@ -103,7 +103,8 @@
             "schema": {
               "type": "string",
               "pattern": "^[0-9a-f]{64}$"
-            }
+            },
+            "description": "Returned index_key. For general extraction this equals the source SHA-256."
           }
         ],
         "responses": {
@@ -278,7 +279,8 @@
             "schema": {
               "type": "string",
               "pattern": "^[0-9a-f]{64}$"
-            }
+            },
+            "description": "Returned index_key. For general extraction this equals the source SHA-256."
           },
           {
             "name": "job",
@@ -472,6 +474,13 @@
           },
           "source_ref": {
             "type": "string"
+          },
+          "context": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional relevance context. Normalize line endings and surrounding Unicode whitespace. Empty/null/omitted preserves general extraction. Maximum 16384 UTF-8 bytes after normalization."
           }
         },
         "type": "object",
@@ -508,7 +517,8 @@
           "interrupted",
           "all_windows_failed",
           "no_usable_facts",
-          "rolled_back"
+          "rolled_back",
+          "context_mismatch"
         ],
         "description": "Stable reason code. Contains no source text, model output or credentials."
       },
@@ -611,6 +621,13 @@
               "job": {
                 "type": "string",
                 "description": "Opaque indexing attempt identifier."
+              },
+              "context_hash": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Native worker confirmation of the extraction context. Absent for legacy general extraction."
               }
             },
             "required": [
@@ -716,6 +733,18 @@
                 "type": "null"
               }
             ]
+          },
+          "index_key": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Opaque extraction identity; differs from source sha256 for contextual indexes."
+          },
+          "context_hash": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "SHA-256 of normalized context, or null for general extraction."
           }
         },
         "required": [

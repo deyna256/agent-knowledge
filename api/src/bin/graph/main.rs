@@ -1,3 +1,6 @@
+use agent_knowledge::context::IndexContext;
+use agent_knowledge::events;
+use std::time::Instant;
 mod input;
 mod model;
 mod store;
@@ -115,6 +118,12 @@ async fn stage(
         Err(Reason::ModelConfiguration) => return Err(Error::Failure(Reason::ModelConfiguration)),
         Err(reason) => {
             *report.result.windows.skipped.as_mut().unwrap() += 1;
+            events::emit(
+                "knowledge-graph",
+                "warn",
+                "graph.window_skipped",
+                serde_json::json!({"storage_key":hash,"job_id":report.job,"stage":"extraction","first":outcome.first,"last":outcome.last,"attempts":outcome.attempts,"reason":reason}),
+            );
             let row = SkippedWindow {
                 first: outcome.first,
                 last: outcome.last,
@@ -137,6 +146,7 @@ async fn extract_file(
     hash: &str,
     body: Body,
     report: &mut GraphReport,
+    context: &IndexContext,
     out: &mut impl Write,
     skipped: &mut impl Write,
 ) -> Result<(), Error> {
@@ -144,21 +154,30 @@ async fn extract_file(
     let mut pos = 0;
     let mut total = 0;
     let mut window = Window::default();
+    let job_id = report.job.clone();
     let enqueue = |jobs: &mut JoinSet<_>, w| {
         let model = g.model.clone();
-        jobs.spawn(async move { model.extract(w).await });
+        let context = context.clone();
+        let job_id = job_id.clone();
+        let storage_key = hash.to_owned();
+        jobs.spawn(async move { model.extract(w, &context, &job_id, &storage_key).await });
     };
     let mut frames = body.into_data_stream();
     let mut decoder = input::Fragments::default();
     let mut size = 0usize;
     while let Some(frame) = frames.next().await {
-        let frame = frame.map_err(|_| Error::Input)?;
+        let frame = frame.map_err(|_| {
+            events::emit("knowledge-graph", "error", "graph.input_failed", serde_json::json!({"storage_key":hash,"job_id":report.job,"stage":"receive","reason":"body","received_bytes":size,"fragments":pos}));
+            Error::Input
+        })?;
         size = size.checked_add(frame.len()).ok_or(Error::Large)?;
         if size > g.payload_limit {
             return Err(Error::Large);
         }
         let mut bytes = frame.iter();
-        while let Some(f) = decoder.next(&mut bytes)? {
+        while let Some(f) = decoder.next(&mut bytes).inspect_err(|error| {
+            events::emit("knowledge-graph", "error", "graph.input_failed", serde_json::json!({"storage_key":hash,"job_id":report.job,"stage":"decode","reason":error.reason(),"received_bytes":size,"fragments":pos}));
+    })? {
             if let Some(w) = window.add(pos, f, &g.bpe) {
                 if jobs.len() == 8 {
                     stage(g, hash, &mut jobs, out, skipped, report).await?;
@@ -169,7 +188,9 @@ async fn extract_file(
             pos += 1;
         }
     }
-    decoder.finish()?;
+    decoder.finish().inspect_err(|error| {
+        events::emit("knowledge-graph", "error", "graph.input_failed", serde_json::json!({"storage_key":hash,"job_id":report.job,"stage":"eof","reason":error.reason(),"received_bytes":size,"fragments":pos}));
+    })?;
     if let Some(w) = window.finish() {
         if jobs.len() == 8 {
             stage(g, hash, &mut jobs, out, skipped, report).await?;
@@ -204,12 +225,35 @@ async fn replace(
     body: Body,
 ) -> Result<Response, Error> {
     let job = index_job(&headers)?;
+    let context = IndexContext::decode(
+        headers
+            .get(agent_knowledge::context::HEADER)
+            .map(|h| h.as_bytes()),
+    )
+    .map_err(|_| Error::Input)?;
+    let queued = Instant::now();
     let _writer = g.writers.for_digest(&hash).lock_owned().await;
     let _slot = g.slots.acquire().await.expect("open semaphore");
     if let Some(report) = store::report(&g.db, &hash, &job).await? {
+        if report.context_hash != context.hash() {
+            return Err(Error::Input);
+        }
+        events::emit(
+            "knowledge-graph",
+            "info",
+            "graph.reused",
+            serde_json::json!({"storage_key":hash,"job_id":job,"state":report.result.state}),
+        );
         return Ok(report_response(report));
     }
-    let report = GraphReport::started(job);
+    events::emit(
+        "knowledge-graph",
+        "info",
+        "graph.started",
+        serde_json::json!({"storage_key":hash,"job_id":job,"queue_ms":queued.elapsed().as_millis(),"contextual":context.text().is_some()}),
+    );
+    let mut report = GraphReport::started(job);
+    report.context_hash = context.hash();
     g.progress
         .lock()
         .unwrap()
@@ -218,21 +262,45 @@ async fn replace(
         graph: &g,
         hash: &hash,
     };
-    publish_file(&g, &hash, body, report).await
+    publish_file(&g, &hash, body, report, &context).await
 }
+fn staging<T>(
+    result: std::io::Result<T>,
+    hash: &str,
+    job: &str,
+    operation: &str,
+) -> Result<T, Error> {
+    result.map_err(|error| {
+        events::emit("knowledge-graph", "error", "graph.storage_failed", serde_json::json!({"storage_key":hash,"job_id":job,"stage":"staging","reason":"storage","operation":operation,"error_kind":format!("{:?}",error.kind())}));
+        Error::Storage
+    })
+}
+
 async fn publish_file(
     g: &Graph,
     hash: &str,
     body: Body,
     mut report: GraphReport,
+    context: &IndexContext,
 ) -> Result<Response, Error> {
-    let facts_file = tempfile::NamedTempFile::new()?;
-    let skips_file = tempfile::NamedTempFile::new()?;
+    let started = Instant::now();
+    let facts_file = staging(
+        tempfile::NamedTempFile::new(),
+        hash,
+        &report.job,
+        "create_facts",
+    )?;
+    let skips_file = staging(
+        tempfile::NamedTempFile::new(),
+        hash,
+        &report.job,
+        "create_skips",
+    )?;
     let mut out = BufWriter::new(facts_file.as_file());
     let mut skips = BufWriter::new(skips_file.as_file());
-    let result = extract_file(g, hash, body, &mut report, &mut out, &mut skips).await;
-    out.flush()?;
-    skips.flush()?;
+    let result = extract_file(g, hash, body, &mut report, context, &mut out, &mut skips).await;
+    staging(out.flush(), hash, &report.job, "flush_facts")?;
+    staging(skips.flush(), hash, &report.job, "flush_skips")?;
     drop(out);
     drop(skips);
     let failure = match result {
@@ -245,7 +313,14 @@ async fn publish_file(
         }
         Ok(())
             if report.result.windows.skipped != Some(0)
-                && facts_file.as_file().metadata()?.len() == 0 =>
+                && staging(
+                    facts_file.as_file().metadata(),
+                    hash,
+                    &report.job,
+                    "stat_facts",
+                )?
+                .len()
+                    == 0 =>
         {
             Some(Reason::NoUsableFacts)
         }
@@ -262,12 +337,26 @@ async fn publish_file(
     let published = store::publish(
         &g.db,
         hash,
-        facts_file.reopen()?,
-        skips_file.reopen()?,
+        staging(facts_file.reopen(), hash, &report.job, "reopen_facts")?,
+        staging(skips_file.reopen(), hash, &report.job, "reopen_skips")?,
         &report,
     )
     .await;
-    published?;
+    published.inspect_err(|error| {
+        events::emit("knowledge-graph", "error", "graph.persistence_failed", serde_json::json!({"storage_key":hash,"job_id":report.job,"stage":"publication","reason":error.reason()}));
+    })?;
+    events::emit(
+        "knowledge-graph",
+        if report.result.state == IndexState::Error {
+            "error"
+        } else if report.result.state == IndexState::Partial {
+            "warn"
+        } else {
+            "info"
+        },
+        "graph.finished",
+        serde_json::json!({"storage_key":hash,"job_id":report.job,"stage":"publication","state":report.result.state,"reason":report.result.reason,"windows":report.result.windows,"elapsed_ms":started.elapsed().as_millis()}),
+    );
     if let Some(reason) = failure {
         return Err(match reason {
             Reason::Input => Error::Input,
@@ -327,9 +416,22 @@ async fn remove(
     let _slot = g.slots.acquire().await.expect("open semaphore");
     if headers.contains_key("X-Index-Job") {
         let job = index_job(&headers)?;
-        return Ok(Json(store::rollback(&g.db, &hash, &job).await?).into_response());
+        let report = store::rollback(&g.db, &hash, &job).await?;
+        events::emit(
+            "knowledge-graph",
+            "info",
+            "graph.rolled_back",
+            serde_json::json!({"storage_key":hash,"job_id":job}),
+        );
+        return Ok(Json(report).into_response());
     }
     store::remove(&g.db, &hash).await?;
+    events::emit(
+        "knowledge-graph",
+        "info",
+        "graph.removed",
+        serde_json::json!({"storage_key":hash}),
+    );
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 async fn search(

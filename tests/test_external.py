@@ -224,7 +224,7 @@ def test_file_limit_through_http(tmp_path, monkeypatch):
                 assert wait_states(api, [name])[0]["status"] == expected
 
 
-def test_delete_and_rebind_while_previous_job_is_running(tmp_path, monkeypatch):
+def test_delete_and_rebind_while_previous_job_is_running(tmp_path, monkeypatch, capfd):
     import asyncio
     from threading import Event
 
@@ -268,6 +268,12 @@ def test_delete_and_rebind_while_previous_job_is_running(tmp_path, monkeypatch):
             assert page["structured_content"]["items"][0]["text"] == "Proof"
             assert calls == ["Proof", "Proof"]
             assert client.delete("/materials/rebound/index").status_code == 204
+
+    events = [
+        json.loads(line) for line in capfd.readouterr().out.splitlines() if line.startswith("{")
+    ]
+    assert any(event["event"] == "index.superseded" for event in events)
+    assert not any(event["event"] == "index.failed" for event in events)
 
 
 def test_graph_worker_deduplicates_facts_without_losing_evidence(tmp_path):
@@ -637,7 +643,9 @@ def test_startup_cleanup_pages_retry_failed_deletions(tmp_path):
                 pass
             with engine.begin() as conn:
                 conn.execute(
-                    text("INSERT INTO contents VALUES (:hash,'ready','','[]','')"),
+                    text(
+                        "INSERT INTO contents(hash,state,job,issues,updated) VALUES (:hash,'ready','','[]','')"
+                    ),
                     [{"hash": h} for h in hashes],
                 )
                 conn.execute(
