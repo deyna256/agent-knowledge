@@ -240,6 +240,10 @@ def test_https_origin_and_index_connections(tmp_path, monkeypatch):
             self.send_response(204)
             self.end_headers()
 
+        def do_DELETE(self):
+            self.send_response(204)
+            self.end_headers()
+
     cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
     subprocess.run(
         [
@@ -302,18 +306,21 @@ def test_https_origin_and_index_connections(tmp_path, monkeypatch):
                         == 202
                     )
                     assert wait_states(client, ["remote"])[0]["status"] == expected
-                assert seen == [
+                sources = [path for path in seen if not path.startswith(("/graph/", "/chunks/"))]
+                assert sources == [
                     "/redirect",
                     "/wrong",
                     "/large",
                     "/interrupted",
                     "/source",
-                    f"/graph/documents/{digest}",
-                    f"/chunks/documents/{digest}",
                     "/source",
-                    f"/graph/documents/{digest}",
-                    f"/chunks/documents/{digest}",
                 ]
+                writes = [path.split("/documents/") for path in seen if "/documents/" in path]
+                assert len(writes) == 4
+                assert [kind for kind, _ in writes] == ["/graph", "/chunks", "/graph", "/chunks"]
+                assert writes[0][1] == writes[1][1]
+                assert writes[2][1] == writes[3][1]
+                assert writes[0][1] != writes[2][1]
         finally:
             server.shutdown()
             thread.join()

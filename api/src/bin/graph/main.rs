@@ -188,18 +188,22 @@ async fn extract_file(
     Ok(())
 }
 
+fn index_job(headers: &HeaderMap) -> Result<String, Error> {
+    headers
+        .get("X-Index-Job")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .ok_or(Error::Input)
+}
+
 async fn replace(
     State(g): State<App>,
     Path(hash): Path<String>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Error> {
-    let job = headers
-        .get("X-Index-Job")
-        .and_then(|v| v.to_str().ok())
-        .filter(|v| v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or(Error::Input)?
-        .to_owned();
+    let job = index_job(&headers)?;
     let _writer = g.writers.for_digest(&hash).lock_owned().await;
     let _slot = g.slots.acquire().await.expect("open semaphore");
     if let Some(report) = store::report(&g.db, &hash, &job).await? {
@@ -314,11 +318,19 @@ async fn diagnostics(
         store::page(&g.db, &hash, report, q.cursor.as_deref()).await?,
     ))
 }
-async fn remove(State(g): State<App>, Path(hash): Path<String>) -> Result<StatusCode, Error> {
+async fn remove(
+    State(g): State<App>,
+    Path(hash): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, Error> {
     let _writer = g.writers.for_digest(&hash).lock_owned().await;
     let _slot = g.slots.acquire().await.expect("open semaphore");
+    if headers.contains_key("X-Index-Job") {
+        let job = index_job(&headers)?;
+        return Ok(Json(store::rollback(&g.db, &hash, &job).await?).into_response());
+    }
     store::remove(&g.db, &hash).await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 async fn search(
     State(g): State<App>,

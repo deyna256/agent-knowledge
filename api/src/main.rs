@@ -101,9 +101,10 @@ async fn diagnostics(
     if report.job != q.job {
         return Err(bad());
     }
+    let key = api.catalog.index_key(&hash, &q.job).await?;
     let page = api
         .graph
-        .diagnostics(&hash, &q.job, q.cursor.as_deref())
+        .diagnostics(&key, &q.job, q.cursor.as_deref())
         .await
         .map_err(|error| {
             if error

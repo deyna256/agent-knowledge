@@ -80,11 +80,17 @@ pub async fn page(s: &Service, headers: &HeaderMap, q: Query, kind: &str) -> Res
     } else if q.sha256.is_some() {
         return Err(bad());
     }
+    let logical: Vec<String> = hashes
+        .iter()
+        .map(|hash| hash.as_str().unwrap().to_owned())
+        .collect();
+    let keys = s.catalog.index_keys(&logical).await?;
     let backend = if graph { &s.graph } else { &s.chunks };
     let mut hits: Vec<Value> = if hashes.is_empty() {
         vec![]
     } else {
-        let mut request = json!({"hashes":hashes,"offset":offset,"limit":limit});
+        let mut request =
+            json!({"hashes":keys.keys().collect::<Vec<_>>(),"offset":offset,"limit":limit});
         request[if graph { "node" } else { "query" }] = json!(selector);
         backend
             .search()
@@ -109,7 +115,14 @@ pub async fn page(s: &Service, headers: &HeaderMap, q: Query, kind: &str) -> Res
     }
     let items = hits
         .into_iter()
-        .map(|hit| cited_item(hit, &materials, graph))
+        .map(|mut hit| {
+            let hash = hit["sha256"]
+                .as_str()
+                .and_then(|key| keys.get(key))
+                .ok_or(Error(StatusCode::BAD_GATEWAY))?;
+            hit["sha256"] = json!(hash);
+            cited_item(hit, &materials, graph)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     if generations(&materials) != generations(&s.catalog.states(&q.scope).await?) {
         return Err(bad());

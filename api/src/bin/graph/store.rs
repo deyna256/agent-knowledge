@@ -1,5 +1,7 @@
 use super::{Error, model::Fact};
-use agent_knowledge::diagnostics::{DiagnosticPage, GraphReport, IndexState, SkippedWindow};
+use agent_knowledge::diagnostics::{
+    DiagnosticPage, GraphReport, IndexState, Reason, SkippedWindow,
+};
 use serde::Deserialize;
 use sqlx::{AnyPool, Row};
 use std::io::{BufRead, BufReader};
@@ -186,6 +188,38 @@ pub async fn page(
         items,
         next_cursor,
     })
+}
+
+pub async fn rollback(db: &AnyPool, hash: &str, job: &str) -> Result<GraphReport, Error> {
+    let mut tx = db.begin().await?;
+    let raw: Option<String> = sqlx::query_scalar("SELECT report FROM graph_reports WHERE hash=$1")
+        .bind(hash)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let mut report = match raw {
+        Some(raw) => serde_json::from_str::<GraphReport>(&raw).map_err(|_| Error::Storage)?,
+        None => {
+            let mut report = GraphReport::started(job.to_owned());
+            report.result.windows = Default::default();
+            report
+        }
+    };
+    if report.job != job {
+        return Err(Error::Input);
+    }
+    if report.result.state != IndexState::Error {
+        sqlx::query("DELETE FROM facts WHERE hash=$1")
+            .bind(hash)
+            .execute(&mut *tx)
+            .await?;
+        report.result.state = IndexState::Error;
+        report.result.reason = Some(Reason::RolledBack);
+        sqlx::query("INSERT INTO graph_reports VALUES ($1,$2,$3) ON CONFLICT(hash) DO UPDATE SET report=excluded.report")
+            .bind(hash).bind(job).bind(serde_json::to_string(&report).map_err(|_| Error::Storage)?)
+            .execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(report)
 }
 
 pub async fn remove(db: &AnyPool, hash: &str) -> Result<(), Error> {

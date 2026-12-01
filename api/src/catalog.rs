@@ -19,6 +19,9 @@ impl Catalog {
             "CREATE TABLE IF NOT EXISTS bindings (id VARCHAR PRIMARY KEY, hash VARCHAR(64) NOT NULL REFERENCES contents(hash))",
             "CREATE INDEX IF NOT EXISTS ix_bindings_hash ON bindings(hash)",
             "CREATE TABLE IF NOT EXISTS indexing_diagnostics (hash VARCHAR(64) PRIMARY KEY, job VARCHAR NOT NULL, report VARCHAR NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS index_generations (hash VARCHAR(64) NOT NULL, job VARCHAR NOT NULL, storage_key VARCHAR(64) NOT NULL, state VARCHAR NOT NULL, PRIMARY KEY(hash,job))",
+            "CREATE INDEX IF NOT EXISTS ix_index_generations_state ON index_generations(state,hash,job)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS ix_index_generations_key ON index_generations(storage_key)",
         ] {
             sqlx::query(ddl).execute(&mut *tx).await?;
         }
@@ -43,10 +46,26 @@ impl Catalog {
                 .execute(&mut *tx)
                 .await?;
         }
-        let interrupted = sqlx::query("SELECT d.hash,d.job,d.report FROM indexing_diagnostics d JOIN contents c ON c.hash=d.hash WHERE c.state='error'").fetch_all(&mut *tx).await?;
+        let interrupted = sqlx::query("SELECT d.hash,d.job,d.report FROM indexing_diagnostics d JOIN contents c ON c.hash=d.hash AND c.job=d.job WHERE c.state='error'").fetch_all(&mut *tx).await?;
         for row in interrupted {
             let raw: String = row.try_get("report")?;
             let mut report: Diagnostics = serde_json::from_str(&raw)?;
+            if matches!(
+                report.indexes.graph.state,
+                agent_knowledge::diagnostics::IndexState::Complete
+                    | agent_knowledge::diagnostics::IndexState::Partial
+            ) {
+                let phase = if report.indexes.chunks.state
+                    == agent_knowledge::diagnostics::IndexState::Complete
+                {
+                    "chunks"
+                } else {
+                    "graph"
+                };
+                sqlx::query("INSERT INTO index_generations VALUES ($1,$2,$1,$3) ON CONFLICT(hash,job) DO NOTHING")
+                    .bind(row.try_get::<String, _>("hash")?).bind(row.try_get::<String, _>("job")?).bind(phase)
+                    .execute(&mut *tx).await?;
+            }
             if !matches!(report.stage, Stage::Done | Stage::Error) {
                 for index in [&mut report.indexes.graph, &mut report.indexes.chunks] {
                     if index.state == agent_knowledge::diagnostics::IndexState::Processing {
@@ -170,17 +189,21 @@ impl Catalog {
         hash: &str,
         report: &Diagnostics,
         state: Option<&str>,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<bool, sqlx::Error> {
         let mut tx = self.0.begin().await?;
-        sqlx::query("UPDATE indexing_diagnostics SET report=$1 WHERE hash=$2 AND job=$3 AND EXISTS (SELECT 1 FROM contents WHERE hash=$2 AND job=$3)")
-            .bind(serde_json::to_string(report).expect("diagnostics serialize")).bind(hash).bind(&report.job).execute(&mut *tx).await?;
+        let mut current = sqlx::query("UPDATE indexing_diagnostics SET report=$1 WHERE hash=$2 AND job=$3 AND EXISTS (SELECT 1 FROM contents WHERE hash=$2 AND job=$3)")
+            .bind(serde_json::to_string(report).expect("diagnostics serialize")).bind(hash).bind(&report.job).execute(&mut *tx).await?.rows_affected() > 0;
+        if report.stage == Stage::Chunks {
+            sqlx::query("UPDATE index_generations SET state='chunks' WHERE hash=$1 AND job=$2 AND state='graph'")
+                .bind(hash).bind(&report.job).execute(&mut *tx).await?;
+        }
         if let Some(state) = state {
             let issues = if state == "error" {
                 r#"["Source or index failed"]"#
             } else {
                 "[]"
             };
-            sqlx::query(
+            current = sqlx::query(
                 "UPDATE contents SET state=$1,issues=$2,updated=$3 WHERE hash=$4 AND job=$5",
             )
             .bind(state)
@@ -189,9 +212,19 @@ impl Catalog {
             .bind(hash)
             .bind(&report.job)
             .execute(&mut *tx)
-            .await?;
+            .await?
+            .rows_affected()
+                > 0;
+            if current && matches!(state, "ready" | "partial") {
+                let published = sqlx::query("UPDATE index_generations SET state='ready' WHERE hash=$1 AND job=$2 AND state='chunks'")
+                    .bind(hash).bind(&report.job).execute(&mut *tx).await?.rows_affected();
+                if published != 1 {
+                    return Err(sqlx::Error::RowNotFound);
+                }
+            }
         }
-        tx.commit().await
+        tx.commit().await?;
+        Ok(current)
     }
 
     pub async fn diagnostics(&self, hash: &str) -> Result<Option<Diagnostics>, sqlx::Error> {
@@ -199,6 +232,94 @@ impl Catalog {
             .bind(hash).fetch_optional(&self.0).await?;
         raw.map(|raw| serde_json::from_str(&raw).map_err(|e| sqlx::Error::Decode(Box::new(e))))
             .transpose()
+    }
+
+    pub async fn start_generation(&self, hash: &str, job: &str) -> Result<String, sqlx::Error> {
+        let key = format!("job-{job}");
+        sqlx::query("INSERT INTO index_generations VALUES ($1,$2,$3,'graph')")
+            .bind(hash)
+            .bind(job)
+            .bind(&key)
+            .execute(&self.0)
+            .await?;
+        Ok(key)
+    }
+
+    pub async fn generations(
+        &self,
+        hash: &str,
+    ) -> Result<Vec<(String, String, String)>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT job,storage_key,state FROM index_generations WHERE hash=$1 ORDER BY job",
+        )
+        .bind(hash)
+        .fetch_all(&self.0)
+        .await
+    }
+
+    pub async fn recovery_page(
+        &self,
+        hash: &str,
+        job: &str,
+    ) -> Result<Vec<(String, String, String, String)>, sqlx::Error> {
+        sqlx::query_as("SELECT hash,job,storage_key,state FROM index_generations WHERE state IN ('graph','chunks') AND (hash>$1 OR (hash=$1 AND job>$2)) ORDER BY hash,job LIMIT 256")
+            .bind(hash).bind(job).fetch_all(&self.0).await
+    }
+
+    pub async fn recovered(&self, hash: &str, job: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE index_generations SET state='recovered' WHERE hash=$1 AND job=$2 AND state IN ('graph','chunks')")
+            .bind(hash).bind(job).execute(&self.0).await?;
+        Ok(())
+    }
+
+    pub async fn forget_generation(&self, hash: &str, job: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM index_generations WHERE hash=$1 AND job=$2")
+            .bind(hash)
+            .bind(job)
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn index_key(&self, hash: &str, job: &str) -> Result<String, sqlx::Error> {
+        Ok(
+            sqlx::query_scalar(
+                "SELECT storage_key FROM index_generations WHERE hash=$1 AND job=$2",
+            )
+            .bind(hash)
+            .bind(job)
+            .fetch_optional(&self.0)
+            .await?
+            .unwrap_or_else(|| hash.to_owned()),
+        )
+    }
+
+    pub async fn index_keys(
+        &self,
+        hashes: &[String],
+    ) -> Result<HashMap<String, String>, sqlx::Error> {
+        let mut keys: HashMap<_, _> = hashes
+            .iter()
+            .map(|hash| (hash.clone(), hash.clone()))
+            .collect();
+        for batch in hashes.chunks(500) {
+            let slots = (1..=batch.len())
+                .map(|n| format!("${n}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT g.storage_key,g.hash FROM index_generations g JOIN contents c ON g.hash=c.hash AND g.job=c.job WHERE g.state='ready' AND g.hash IN ({slots})"
+            );
+            let mut query = sqlx::query_as::<_, (String, String)>(&sql);
+            for hash in batch {
+                query = query.bind(hash);
+            }
+            for (key, hash) in query.fetch_all(&self.0).await? {
+                keys.remove(&hash);
+                keys.insert(key, hash);
+            }
+        }
+        Ok(keys)
     }
 
     pub async fn unbind(&self, id: &str) -> Result<Option<String>, sqlx::Error> {
@@ -279,6 +400,44 @@ async fn select_states(db: &mut AnyConnection, ids: &[&str]) -> Result<Vec<Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn publication_and_recovery_intent_commit_together() -> Result<()> {
+        let db = Catalog::open("sqlite://").await?;
+        let (_, job) = db.bind("lesson", "hash").await?;
+        let job = job.unwrap();
+        let key = db.start_generation("hash", &job).await?;
+        assert!(key.starts_with("job-") && key.len() <= 64);
+        assert_ne!(key, "hash");
+        let mut report = Diagnostics::queued(job.clone());
+        report.stage = Stage::Chunks;
+        db.save("hash", &report, None).await?;
+        sqlx::query("CREATE TRIGGER reject_ready BEFORE UPDATE OF state ON contents WHEN NEW.state='ready' BEGIN SELECT RAISE(FAIL,'offline failure'); END")
+            .execute(&db.0).await?;
+        assert!(db.save("hash", &report, Some("ready")).await.is_err());
+        assert_eq!(
+            db.status_by_hash("hash").await?.as_deref(),
+            Some("processing")
+        );
+        assert_eq!(db.recovery_page("", "").await?.len(), 1);
+        sqlx::query("DROP TRIGGER reject_ready")
+            .execute(&db.0)
+            .await?;
+        assert!(db.save("hash", &report, Some("ready")).await?);
+        assert!(db.recovery_page("", "").await?.is_empty());
+        assert_eq!(
+            db.index_keys(&["hash".into()])
+                .await?
+                .get(&key)
+                .map(String::as_str),
+            Some("hash")
+        );
+        db.unbind("lesson").await?;
+        let (_, newer) = db.bind("lesson", "hash").await?;
+        assert!(!db.save("hash", &report, Some("ready")).await?);
+        assert!(db.current("hash", &newer.unwrap()).await?);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn duplicates_share_jobs_and_only_the_last_removal_releases_content() -> Result<()> {

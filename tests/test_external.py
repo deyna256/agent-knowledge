@@ -538,7 +538,11 @@ def test_graph_worker_abort_retry_and_scope(tmp_path):
             base_url=url,
             event_hooks={
                 "request": [
-                    lambda request: request.headers.setdefault("X-Index-Job", uuid.uuid4().hex)
+                    lambda request: (
+                        request.headers.setdefault("X-Index-Job", uuid.uuid4().hex)
+                        if request.method == "PUT"
+                        else None
+                    )
                 ]
             },
         ) as client,

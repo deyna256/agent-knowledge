@@ -70,5 +70,23 @@ share the digest's report. Ready/partial page cursors are bound to stable materi
 not fluctuating processing counters. Diagnostic pages are bound to digest and job.
 Source text, provider response text and credentials are excluded from reports. This covers
 progress and partial-result diagnostics without an event stream or background polling
-service. Failure of the second index after graph publication still reports an unavailable
-material; coordinated cross-index rollback is outside this change.
+service.
+
+## Recover an unpublished attempt
+
+Each attempt writes both indexes under an isolated job-prefixed storage key. The catalog
+records that key, job and attempted index before sending each write. Recovery contacts
+only indexes whose writes were attempted. Publishing ready/partial and marking
+the generation ready is one catalog transaction; an interrupted transaction leaves the
+attempt unpublished and eligible for recovery. Reads map committed keys back to the
+original source digests before attaching citations. Older ready entries retain their keys. For older failures, only confirmed successful writes
+can be rolled back automatically; ambiguous passage data is preserved.
+
+Recovery deletes only the unpublished generation. The native graph worker preserves its
+receipt and skipped ledger with a rolled_back reason; the same job cannot be replayed as
+success. Cleanup is idempotent and uses the existing per-digest writer lock. Pending cleanup
+survives failure, runs at startup before serving requests and before a retry for that digest.
+A newer job cannot lose its cleanup record when catalog diagnostics are reset. Metadata for
+a recovered attempt is released on retry or after the last binding is removed. Ready data
+and other bindings remain available. No snapshots of previously published documents are
+needed: ready/partial digests are reused, while different bytes use a different digest.

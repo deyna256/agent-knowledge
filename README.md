@@ -123,7 +123,7 @@ Each base URL exposes the following operations. A successful write acknowledges 
 | `PUT /documents/{sha256}` on chunk index | Ordered JSON array of `{text, section}` | 204 after replacing the digest's records |
 | `PUT /documents/{sha256}` on native graph index | Same fragments; `X-Index-Job` identifies the attempt | 200 and a graph report after durable complete or partial replacement |
 | `GET /documents/{sha256}/diagnostics?job={job}` on native graph index | Optional pagination cursor | Graph report and a bounded page of skipped ranges |
-| `DELETE /documents/{sha256}` | Empty | 204, including when already absent |
+| `DELETE /documents/{sha256}` | Empty | 204 for full removal; native graph rollback with `X-Index-Job` returns 200 and an error report |
 | `POST /search` on chunk index | `{hashes, query, limit, offset}` | Array of `{sha256, position, text, section}` |
 | `POST /search` on graph index | `{hashes, node, limit, offset}` | Array of `{source, target, description, sha256, first, last}` |
 
@@ -152,17 +152,44 @@ replacement. Useful validated facts and the final report are committed together.
 replacement preserves the previous graph. These checks enforce structure and consistency,
 not factual truth.
 
-The native graph worker requires `X-Index-Job`. The API supplies its existing job token;
+The native graph worker requires `X-Index-Job` on PUT. Private document keys are opaque
+keys supplied by the catalog, rather than public source digests for new attempts.
+The API supplies its existing job token;
 repeating a committed attempt returns its stored report without more model calls. Skipped
 ranges are stored separately and paginated, so large documents do not create oversized
 status responses. Legacy external graph adapters that acknowledge an atomic complete
 replacement with HTTP 204 remain supported with unknown coverage counts.
 
-**Index protocol migration.** Upgrade the API before the native graph worker. Older APIs
-do not send the required job token. Existing catalog and graph tables are retained; new
-diagnostic tables are created at startup. Existing citations remain valid. Automatic
-rollback across the graph and passage indexes is separate work: if passage indexing
-fails after graph publication, the catalog reports `error` and hides the material.
+**Index protocol migration.** The earlier transition from PUT/204 needs an API that
+sends the job token before a graph worker that requires it. This recovery version needs
+a worker supporting job-aware DELETE to retain rollback diagnostics. Existing catalog
+and graph tables are retained; new metadata tables are created at startup. Existing
+citations remain valid. Automatic
+recovery removes unpublished attempt data after an index failure. The catalog publishes
+an attempt only after both indexes acknowledge it; `ready`/`partial` and its internal
+index key are committed together. Recovery is recorded before the first index write,
+retried before serving requests after restart, and retried before a new attempt for
+the same digest. Failed cleanup keeps its record; startup waits for cleanup to succeed.
+One API process must own each catalog, as before.
+
+Each new attempt uses an isolated private document key. Public SHA-256 values,
+material IDs, fragment positions and HTTP/MCP citations remain unchanged. Existing
+ready/partial materials continue to use their original keys. Known older failed jobs
+with a completed graph have that graph recovered at startup. Older passage data is removed only when diagnostics confirm a successful write;
+ambiguous data is retained rather than guessing whether it replaced prior data;
+removing the last binding still releases them. Older failures without sufficient graph
+diagnostics are also retained.
+
+A native graph DELETE with `X-Index-Job` rolls back that job's facts and keeps its
+coverage and skipped-range diagnostics. A successfully written graph's receipt becomes
+`error/rolled_back`; failed extractions retain their original reason. Replaying the same
+job cannot republish it. A DELETE without the header releases
+facts and diagnostics, including when already absent. Completed failed-job diagnostics
+remain available until retry or removal; a retry releases the older attempt's metadata.
+Legacy adapters accepting DELETE with HTTP 204 remain supported with unknown coverage.
+Private adapters must accept opaque document keys and serialize PUT and DELETE so
+deletion waits for an active write. New attempt keys use the existing job UUID with a
+`job-` prefix, keeping them disjoint from legacy source digests.
 
 **Graph model response migration.** Models and test doubles must return the JSON format
 above; tuple responses from older versions are rejected. This model-format change

@@ -367,7 +367,11 @@ def test_catalog_recovers_lost_ack_from_committed_worker_receipt(tmp_path):
                     ).raise_for_status()
                     report = wait_states(api, ["lesson"])[0]
                     assert report["status"] == "ready", json.dumps(report)
-                    assert calls == Counter(A=1) and puts == [digest]
+                    with sqlite3.connect(tmp_path / "catalog.db") as connection:
+                        storage_key = connection.execute(
+                            "SELECT storage_key FROM index_generations WHERE hash=?", (digest,)
+                        ).fetchone()[0]
+                    assert calls == Counter(A=1) and puts == [storage_key]
 
 
 def test_legacy_rows_preserve_unknown_diagnostics(tmp_path):

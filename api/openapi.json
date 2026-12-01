@@ -507,7 +507,8 @@
           "input",
           "interrupted",
           "all_windows_failed",
-          "no_usable_facts"
+          "no_usable_facts",
+          "rolled_back"
         ],
         "description": "Stable reason code. Contains no source text, model output or credentials."
       },

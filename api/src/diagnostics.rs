@@ -17,6 +17,7 @@ pub enum Reason {
     Interrupted,
     AllWindowsFailed,
     NoUsableFacts,
+    RolledBack,
 }
 
 impl std::fmt::Display for Reason {

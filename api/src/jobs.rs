@@ -27,6 +27,18 @@ impl Service {
             slots: Semaphore::new(limit),
             writers: DigestLocks::default(),
         });
+        let (mut hash, mut job) = (String::new(), String::new());
+        loop {
+            let page = api.catalog.recovery_page(&hash, &job).await?;
+            let Some((last_hash, last_job, _, _)) = page.last() else {
+                break;
+            };
+            hash.clone_from(last_hash);
+            job.clone_from(last_job);
+            for (hash, job, key, phase) in page {
+                api.recover(&hash, &job, &key, phase == "chunks").await?;
+            }
+        }
         let mut after = String::new();
         loop {
             let page = api.catalog.orphan_page(&after).await?;
@@ -44,7 +56,14 @@ impl Service {
         let lock = self.writers.for_digest(&hash);
         let _writer = lock.lock().await;
         let mut report = Diagnostics::queued(job.clone());
-        let result = self.build(&hash, &job, source, &mut report).await;
+        let result = match self.catalog.current(&hash, &job).await {
+            Ok(false) => return,
+            Err(error) => Err(error.into()),
+            Ok(true) => match self.prepare(&hash, &job).await {
+                Ok(()) => self.build(&hash, &job, source, &mut report).await,
+                Err(error) => Err(error),
+            },
+        };
         let state = match result {
             Ok(()) => {
                 report.stage = Stage::Done;
@@ -75,14 +94,88 @@ impl Service {
                 "error"
             }
         };
-        if self
-            .catalog
-            .save(&hash, &report, Some(state))
-            .await
-            .is_err()
-        {
+        let saved = self.catalog.save(&hash, &report, Some(state)).await;
+        if matches!(state, "ready" | "partial") && matches!(saved, Ok(true)) {
+            return;
+        }
+        if saved.is_err() {
             eprintln!("failed to record indexing result");
         }
+        match self.catalog.generations(&hash).await {
+            Ok(rows) => {
+                for (owner, key, state) in rows {
+                    if owner == job
+                        && matches!(state.as_str(), "graph" | "chunks")
+                        && self
+                            .recover(&hash, &job, &key, state == "chunks")
+                            .await
+                            .is_err()
+                    {
+                        eprintln!("index recovery pending");
+                    }
+                }
+            }
+            Err(_) => eprintln!("index recovery pending"),
+        }
+    }
+
+    async fn prepare(&self, hash: &str, job: &str) -> Result<()> {
+        for (owner, key, state) in self.catalog.generations(hash).await? {
+            if owner != job {
+                if matches!(state.as_str(), "graph" | "chunks") {
+                    self.recover(hash, &owner, &key, state == "chunks").await?;
+                }
+                self.discard_generation(hash, &owner, &key, state == "ready")
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn recover(&self, hash: &str, job: &str, key: &str, chunks: bool) -> Result<()> {
+        let graph = self.graph.rollback(key, job).await?;
+        if chunks {
+            self.chunks.remove(key).await?;
+        }
+        if let Some(mut report) = self.catalog.diagnostics(hash).await?
+            && report.job == job
+        {
+            if let Some(graph) = graph {
+                report.indexes.graph = graph.result;
+            } else {
+                report.indexes.graph.state = IndexState::Error;
+                report.indexes.graph.reason = Some(Reason::RolledBack);
+            }
+            if chunks
+                && matches!(
+                    report.indexes.chunks.state,
+                    IndexState::Processing | IndexState::Complete
+                )
+            {
+                report.indexes.chunks.state = IndexState::Error;
+                report.indexes.chunks.reason = Some(Reason::RolledBack);
+            }
+            report.stage = Stage::Error;
+            report.reason.get_or_insert(Reason::Interrupted);
+            self.catalog.save(hash, &report, Some("error")).await?;
+        }
+        self.catalog.recovered(hash, job).await?;
+        Ok(())
+    }
+
+    async fn discard_generation(
+        &self,
+        hash: &str,
+        job: &str,
+        key: &str,
+        chunks: bool,
+    ) -> Result<(), Error> {
+        if chunks {
+            self.chunks.remove(key).await?;
+        }
+        self.graph.remove(key).await?;
+        self.catalog.forget_generation(hash, job).await?;
+        Ok(())
     }
 
     async fn build(
@@ -126,10 +219,11 @@ impl Service {
         if !self.catalog.current(hash, job).await? {
             return Ok(());
         }
+        let key = self.catalog.start_generation(hash, job).await?;
         report.stage = Stage::Graph;
         report.indexes.graph.state = IndexState::Processing;
         self.catalog.save(hash, report, None).await?;
-        let graph = self.graph.replace_graph(hash, job, &payload).await?;
+        let graph = self.graph.replace_graph(&key, job, &payload).await?;
         report.indexes.graph = graph.result;
         self.catalog.save(hash, report, None).await?;
         if report.indexes.graph.state == IndexState::Error {
@@ -142,7 +236,7 @@ impl Service {
         report.indexes.chunks.state = IndexState::Processing;
         self.catalog.save(hash, report, None).await?;
         self.chunks
-            .replace(hash, &payload)
+            .replace(&key, &payload)
             .await
             .map_err(|_| anyhow::Error::from(Reason::Index))?;
         report.indexes.chunks.state = IndexState::Complete;
@@ -160,9 +254,10 @@ impl Service {
             {
                 let key = (hash.to_owned(), job.to_owned());
                 if !snapshots.contains_key(&key) {
+                    let storage_key = self.catalog.index_key(hash, job).await?;
                     let report = self
                         .graph
-                        .diagnostics(hash, job, None)
+                        .diagnostics(&storage_key, job, None)
                         .await
                         .ok()
                         .flatten()
@@ -197,6 +292,15 @@ impl Service {
 
     async fn purge(&self, hash: &str) -> Result<(), Error> {
         if self.catalog.orphan(hash).await? {
+            for (job, key, phase) in self.catalog.generations(hash).await? {
+                self.discard_generation(
+                    hash,
+                    &job,
+                    &key,
+                    matches!(phase.as_str(), "chunks" | "ready"),
+                )
+                .await?;
+            }
             self.chunks.remove(hash).await?;
             self.graph.remove(hash).await?;
             self.catalog.forget_orphan(hash).await?;

@@ -131,6 +131,25 @@ impl Endpoint {
         Err(Reason::Index.into())
     }
 
+    pub async fn rollback(&self, key: &str, job: &str) -> Result<Option<GraphReport>> {
+        let response = self
+            .http
+            .delete(self.document(key))
+            .header("X-Index-Job", job)
+            .send()
+            .await?
+            .error_for_status()?;
+        if response.status() == reqwest::StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        let report: GraphReport = response.json().await?;
+        anyhow::ensure!(
+            report.valid(job) && report.result.state == IndexState::Error,
+            Reason::Index
+        );
+        Ok(Some(report))
+    }
+
     pub async fn remove(&self, digest: &str) -> Result<(), reqwest::Error> {
         self.http
             .delete(self.document(digest))
