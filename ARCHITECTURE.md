@@ -39,3 +39,7 @@ Both HTTP and MCP use the same search implementation. It checks the selected IDs
 Each private endpoint accepts ordered fragments, up to four times the configured document size per request and 64 KiB of JSON per fragment. Tantivy assigns consecutive positions and commits at the end. The graph adapter carries its current extraction window across frames, allows up to eight active windows per document and stages facts on disk before one SQL transaction. Failed writes preserve the previous index. The graph process also needs a writable disk-backed temp directory.
 
 The supplied chunk worker runs in Python and the graph worker runs in Rust. Any service implementing the [private index HTTP contract](README.md#private-index-api) can replace either one.
+
+The graph worker sorts and deduplicates normalized facts within each extraction window
+before staging them. Equality includes source, target, description and both fragment
+positions. It does not merge facts across windows or documents.

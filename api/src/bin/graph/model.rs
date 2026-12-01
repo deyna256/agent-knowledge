@@ -46,7 +46,7 @@ impl Window {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Fact {
     pub source: String,
     pub target: Option<String>,
@@ -145,5 +145,55 @@ fn parse(text: &str, first: i32, last: i32) -> Vec<Fact> {
             last,
         })
     }
+    facts.sort_unstable();
+    facts.dedup();
     facts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removes_nonadjacent_facts_after_normalization() {
+        let text = concat!(
+            r#"("entity"<|>Prism<|>Concept<|>An optical object)##"#,
+            r#"("entity"<|>Light<|>Concept<|>Visible radiation)##"#,
+            r#"("relationship"<|>Prism<|>Light<|>Separates light<|>1)##"#,
+            r#"("entity"<|> prism <|>Concept<|> An optical object )##"#,
+            r#"("entity"<|>LIGHT<|>Concept<|>Visible radiation)##"#,
+            r#"("relationship"<|> prism <|> light <|> Separates light <|>1)##"#,
+            "<|COMPLETE|>"
+        );
+        let facts = parse(text, 3, 5);
+        assert_eq!(facts.len(), 3);
+        for (source, target, description) in [
+            ("PRISM", None, "An optical object"),
+            ("LIGHT", None, "Visible radiation"),
+            ("PRISM", Some("LIGHT"), "Separates light"),
+        ] {
+            assert!(facts.iter().any(|f| {
+                f.source == source
+                    && f.target.as_deref() == target
+                    && f.description == description
+                    && f.first == 3
+                    && f.last == 5
+            }));
+        }
+    }
+
+    #[test]
+    fn preserves_distinct_descriptions_directions_and_entities() {
+        for text in [
+            r#"("entity"<|>A<|>Concept<|>First description)##("entity"<|>A<|>Concept<|>Second description)"#,
+            r#"("entity"<|>A<|>Concept<|>Object)##("entity"<|>A<|>Concept<|>object)"#,
+            r#"("entity"<|>A<|>Concept<|>An object)##("entity"<|>A<|>Concept<|>An  object)"#,
+            r#"("relationship"<|>A<|>B<|>Related<|>1)##("relationship"<|>B<|>A<|>Related<|>1)"#,
+            r#"("entity"<|>A<|>Concept<|>Related)##("relationship"<|>A<|>A<|>Related<|>1)"#,
+            "(\"entity\"<|>caf\u{e9}<|>Concept<|>Object)##(\"entity\"<|>cafe\u{301}<|>Concept<|>Object)",
+            "(\"entity\"<|>A<|>Concept<|>Object)##(\"entity\"<|>\u{410}<|>Concept<|>Object)",
+        ] {
+            assert_eq!(parse(text, 0, 0).len(), 2, "{text}");
+        }
+    }
 }

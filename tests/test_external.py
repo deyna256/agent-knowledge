@@ -247,6 +247,68 @@ def test_delete_and_rebind_while_previous_job_is_running(tmp_path, monkeypatch):
             assert client.delete("/materials/rebound/index").status_code == 204
 
 
+def test_graph_worker_deduplicates_facts_without_losing_evidence(tmp_path):
+    import sqlite3
+
+    from litestar import Litestar, post
+    from litestar.params import JSONBody
+
+    tuples = [
+        '("entity"<|>Prism<|>Concept<|>An optical object)',
+        '("entity"<|>Light<|>Concept<|>Visible radiation)',
+        '("relationship"<|>Prism<|>Light<|>Separates light<|>1)',
+    ]
+    facts = "##".join(tuples + tuples + ["<|COMPLETE|>"])
+
+    @post("/chat/completions", status_code=200)
+    async def completion(data: JSONBody[dict]) -> dict:
+        return {"choices": [{"finish_reason": "stop", "message": {"content": facts}}]}
+
+    db = tmp_path / "graph.db"
+    digests = ["a" * 64, "b" * 64]
+    rows = [
+        {"text": "First", "section": "A"},
+        {"text": "Second", "section": "A"},
+        {"text": "Third", "section": "B"},
+    ]
+    with (
+        serve(Litestar([completion])) as model,
+        native_server(
+            "agent-knowledge-graph",
+            AK_GRAPH_DATABASE_URL=f"sqlite:///{db}",
+            AK_LLM_BASE_URL=model,
+            AK_LLM_MODEL="offline-test",
+            AK_LLM_API_KEY="test",
+            AK_INDEX_TOKEN="",
+        ) as client,
+    ):
+        for digest in digests:
+            for _ in range(2):
+                assert client.put(f"/documents/{digest}", json=rows).status_code == 204
+                hits = (
+                    client.post("/search", json=dict(hashes=[digest], limit=20, offset=0))
+                    .raise_for_status()
+                    .json()
+                )
+                assert len(hits) == 6
+                assert {
+                    (h["sha256"], h["source"], h["target"], h["description"], h["first"], h["last"])
+                    for h in hits
+                } == {
+                    (digest, source, target, description, first, last)
+                    for source, target, description in [
+                        ("PRISM", None, "An optical object"),
+                        ("LIGHT", None, "Visible radiation"),
+                        ("PRISM", "LIGHT", "Separates light"),
+                    ]
+                    for first, last in [(0, 1), (2, 2)]
+                }
+        with sqlite3.connect(db) as connection:
+            assert connection.execute(
+                "SELECT hash, COUNT(*) FROM facts GROUP BY hash ORDER BY hash"
+            ).fetchall() == [(digest, 6) for digest in digests]
+
+
 def test_graph_worker_abort_retry_and_scope(tmp_path):
     import asyncio
     from threading import Event
