@@ -11,7 +11,7 @@ flowchart LR
     API -->|ordered fragments| T["Chunk index endpoint"]
     API -->|same fragments| G["Graph index endpoint"]
     T --> Search["Tantivy and mMARCO"]
-    G --> Graph["Rust · Microsoft extraction prompt · SQL facts"]
+    G --> Graph["Rust · GraphRAG-derived extraction · SQL facts"]
 ```
 
 ## Index a material
@@ -43,3 +43,16 @@ The supplied chunk worker runs in Python and the graph worker runs in Rust. Any 
 The graph worker sorts and deduplicates normalized facts within each extraction window
 before staging them. Equality includes source, target, description and both fragment
 positions. It does not merge facts across windows or documents.
+
+The graph extraction prompt is adapted from Microsoft GraphRAG 3.3.0. Static instructions
+are sent as a system message; the user message contains the source passage. The model
+returns JSON entities and relationships. The worker validates the whole response's
+format, entity identities and relationship endpoints before staging facts. Explicit empty
+arrays are distinct from invalid output. Each replacement request allows at most three
+model requests per window, including retries for invalid output and transient provider
+failures; correction requests contain a concise validation reason. Exhausted validation
+and refusals return HTTP 422, preventing the catalog from retrying the replacement. Provider
+failures remain eligible for the catalog's existing transient HTTP retry. A failed window
+fails the entire replacement, preserving the previous graph. Citation positions and the
+public index API are unchanged. Validation checks structure and consistency, not factual
+truth.

@@ -63,7 +63,7 @@ The container endpoints listen on ports 8767 (passages) and 8768 (graph). Mount 
 uv run --locked --extra chunks uvicorn agent_knowledge_base.index_service:create_chunks_app --factory --host 0.0.0.0 --port 8767
 ```
 
-**Graph service.** Set `AK_GRAPH_DATABASE_URL` for graph facts, and `AK_LLM_BASE_URL`, `AK_LLM_MODEL`, `AK_LLM_API_KEY` for an OpenAI-compatible model. The Rust worker uses the Microsoft GraphRAG 3.3.0 extraction prompt and tuple format to extract facts over section-bounded windows of about 900 tokens with up to eight requests in flight per file. Queries read stored facts. When redistributing the graph binary, include the license for its embedded prompt. [Upstream prompt](https://github.com/microsoft/graphrag/blob/v3.3.0/packages/graphrag/graphrag/prompts/index/extract_graph.py) · [Microsoft license](api/src/bin/graph/MICROSOFT-LICENSE)
+**Graph service.** Set `AK_GRAPH_DATABASE_URL` for graph facts, and `AK_LLM_BASE_URL`, `AK_LLM_MODEL`, `AK_LLM_API_KEY` for an OpenAI-compatible model. The Rust worker adapts Microsoft GraphRAG 3.3.0 extraction guidance to a simple JSON response over section-bounded windows of about 900 tokens, with up to eight requests in flight per file. The prompt prioritizes concise, explicitly supported facts, with Russian descriptions and original entity names. Queries read stored facts. When redistributing the graph binary, include the license for its embedded prompt. [Upstream prompt](https://github.com/microsoft/graphrag/blob/v3.3.0/packages/graphrag/graphrag/prompts/index/extract_graph.py) · [Microsoft license](api/src/bin/graph/MICROSOFT-LICENSE)
 
 ```sh
 just graph
@@ -96,6 +96,27 @@ Positions are zero-based. Graph evidence covers both endpoints of the fragment r
 The supplied graph worker removes exact normalized fact duplicates within each extraction
 window before publication. Different descriptions, relationship directions and evidence
 ranges or document hashes remain distinct.
+
+The model must return one JSON object with both `entities` and `relationships` arrays:
+
+```json
+{"entities":[{"name":"Prism","type":"Concept","description":"Оптический объект"}],"relationships":[]}
+```
+
+Entity records have `name`, `type` and `description`; relationship records have `source`,
+`target` and `description`. Additional fields are rejected. Relationship endpoints must
+refer to declared entities, and each normalized name must have a consistent type. Empty
+output is valid only as `{"entities":[],"relationships":[]}`. The worker validates the
+whole response before publication, without requiring a provider-specific structured-output
+API. Each replacement request allows at most three model requests per window, including
+retries for invalid output and transient provider failures. Exhausted validation and model
+refusals return HTTP 422, which the catalog does not retry. Provider failures may still
+trigger the catalog's existing replacement retry. Failed replacements preserve the previous
+graph. These checks enforce structure and consistency, not factual truth.
+
+**Graph model response migration.** Models and test doubles must return the JSON format
+above; tuple responses from older versions are rejected. The private index API and
+citations are unchanged. Reindex existing documents to apply the adapted prompt.
 
 **Python adapter migration.** Custom indexes must implement async
 `replace_stream(sha256, fragments: AsyncIterable[Fragment])`. `create_chunks_app` rejects

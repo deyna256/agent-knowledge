@@ -26,6 +26,7 @@ use tokio::{sync::Semaphore, task::JoinSet};
 enum Error {
     Input,
     Large,
+    Extraction,
     Model,
     Storage,
 }
@@ -34,6 +35,7 @@ impl IntoResponse for Error {
         match self {
             Self::Input => StatusCode::BAD_REQUEST,
             Self::Large => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::Extraction => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Model => StatusCode::BAD_GATEWAY,
             Self::Storage => StatusCode::INTERNAL_SERVER_ERROR,
         }
