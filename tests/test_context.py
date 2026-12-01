@@ -5,19 +5,64 @@ import hashlib
 import json
 import logging
 import os
+import socket
 import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
-from litestar import Litestar, delete, post, put
-from litestar.params import JSONBody
+import pytest
+from litestar import Litestar, Response, delete, post, put
+from litestar.params import FromPath, JSONBody
 from native_server import native_server, wait_states
 from test_external import serve
 
 from agent_knowledge_base.backends.tantivy import TantivyChunkIndex
 from agent_knowledge_base.index_service import create_chunks_app
 from agent_knowledge_base.logging import EventFormatter
+
+
+@pytest.mark.parametrize("stage", ["graph", "chunks"])
+@pytest.mark.parametrize("failure", ["unauthorized", "connect"])
+def test_worker_failures_log_safe_status_and_transport(tmp_path, capfd, stage, failure):
+    @put("/{kind:str}/documents/{digest:str}", status_code=200)
+    async def worker(kind: FromPath[str], digest: FromPath[str]) -> Response:
+        return Response(
+            content=None,
+            status_code=401 if kind == stage and failure == "unauthorized" else 204,
+        )
+
+    source = b"# Evidence\nSupported fact.\n"
+    (tmp_path / "source.md").write_bytes(source)
+    with socket.socket() as unavailable:
+        unavailable.bind(("127.0.0.1", 0))
+        refused = f"http://127.0.0.1:{unavailable.getsockname()[1]}"
+        with serve(Litestar([worker])) as workers:
+            endpoints = {kind: f"{workers}/{kind}" for kind in ("graph", "chunks")}
+            if failure == "connect":
+                endpoints[stage] = refused
+            with native_server(
+                AK_DATABASE_URL=f"sqlite:///{tmp_path}/catalog.db",
+                AK_SOURCES_DIR=str(tmp_path),
+                AK_GRAPH_INDEX_URL=endpoints["graph"],
+                AK_GRAPH_INDEX_TOKEN="private-worker-token",
+                AK_CHUNK_INDEX_URL=endpoints["chunks"],
+                AK_CHUNK_INDEX_TOKEN="private-worker-token",
+            ) as api:
+                api.put(
+                    "/materials/failed/index",
+                    json={"sha256": hashlib.sha256(source).hexdigest(), "source_ref": "source.md"},
+                ).raise_for_status()
+                assert wait_states(api, ["failed"])[0]["status"] == "error"
+
+    output = capfd.readouterr()
+    events = [json.loads(line) for line in output.out.splitlines() if line.startswith("{")]
+    failed = next(e for e in events if e["event"] == "index.request_failed")
+    assert failed["stage"] == stage
+    assert failed["job_id"] and failed["storage_key"].startswith("job-")
+    assert failed["http_status"] == (401 if failure == "unauthorized" else None)
+    assert failed["transport"] == ("http_status" if failure == "unauthorized" else "connect")
+    assert "private-worker-token" not in output.out + output.err
 
 
 @contextmanager

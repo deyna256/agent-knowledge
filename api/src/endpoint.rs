@@ -43,6 +43,10 @@ impl Endpoint {
         payload
             .replace(&self.http, &self.document(digest), Some(job))
             .await
+            .inspect_err(|error| {
+                let http = error.downcast_ref::<reqwest::Error>();
+                agent_knowledge::events::emit("agent-knowledge", "error", "index.request_failed", serde_json::json!({"stage":"chunks","job_id":job,"storage_key":digest,"http_status":http.and_then(|e| e.status()).map(|s| s.as_u16()),"transport":http.map(agent_knowledge::events::transport)}));
+            })
     }
 
     pub async fn diagnostics(
@@ -115,6 +119,12 @@ impl Endpoint {
                     None
                 }
                 Ok(response) => {
+                    agent_knowledge::events::emit(
+                        "agent-knowledge",
+                        "warn",
+                        "index.request_failed",
+                        serde_json::json!({"stage":"graph","job_id":job,"storage_key":digest,"attempt":attempt+1,"http_status":response.status().as_u16(),"transport":"http_status"}),
+                    );
                     let retryable = matches!(response.status().as_u16(), 502..=504);
                     let reason = response
                         .json::<serde_json::Value>()
@@ -127,7 +137,16 @@ impl Endpoint {
                 Err(error) if error.downcast_ref::<std::io::Error>().is_some() => {
                     return Err(Reason::Storage.into());
                 }
-                Err(_) => None,
+                Err(error) => {
+                    let http = error.downcast_ref::<reqwest::Error>();
+                    agent_knowledge::events::emit(
+                        "agent-knowledge",
+                        "warn",
+                        "index.request_failed",
+                        serde_json::json!({"stage":"graph","job_id":job,"storage_key":digest,"attempt":attempt+1,"http_status":http.and_then(|e| e.status()).map(|s| s.as_u16()),"transport":http.map(agent_knowledge::events::transport)}),
+                    );
+                    None
+                }
             };
             // A lost response must not re-run an already committed extraction.
             if let Ok(Some(page)) = self.diagnostics(digest, job, None).await
