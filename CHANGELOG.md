@@ -2,6 +2,27 @@
 
 <!-- towncrier release notes start -->
 
+## [0.3.0] - 2026-12-01
+
+### Added
+
+- Publish validated graph facts when individual extraction windows fail, with an explicit partial status and paginated skipped-range diagnostics. Preserve the previous graph on fatal errors or when no useful partial result is available. (#7)
+- Expose typed indexing diagnostics with job identity, processing stage, per-index outcome, safe failure reasons and nullable window counters. Preserve completed reports across restarts and shared material bindings; retries start with fresh counters. (#9)
+
+### Fixed
+
+- Validate graph extraction before publication and retry invalid responses within a per-window limit of three model requests per replacement, preserving the previous graph when the document cannot be published. Adapt the prompt to favor concise, explicitly supported facts using JSON entities and relationships. Models and test doubles must return JSON instead of tuples; reindex existing documents to apply the adapted prompt. (#5)
+- Remove exact normalized duplicate graph facts before publication, preserving distinct descriptions, relationship directions and source evidence. Reindex existing documents to remove previously stored duplicates. (#6)
+- Recover unpublished index writes after a second-index failure or interrupted publication. Isolate attempts by storage key, persist recovery before writes, and publish readiness atomically with the generation. Retry cleanup after restart; preserve bindings, newer attempts, citations and failed-job diagnostics. (#8)
+
+### Migration
+
+- Clients must accept `partial` as queryable and inspect graph coverage; its passage index is complete.
+- Model responses must use the documented JSON entities/relationships format. Reindex existing documents to apply the updated prompt and duplicate removal; existing ready data and citations remain readable.
+- Upgrade the API and graph worker together, retaining their databases and mounted data. The graph worker requires `X-Index-Job` on PUT; job-aware DELETE retains rollback diagnostics. When upgrading services separately from the older PUT/204 protocol, install the job-token API before the worker that requires it.
+- Private adapters must accept opaque `job-...` document keys and serialize PUT/DELETE. Legacy adapters returning HTTP 204 remain supported with unknown coverage. Ambiguous writes from older failed jobs are retained rather than deleting potentially valid prior data.
+
+
 ## [0.2.0] - 2026-11-30
 
 ### Changed
