@@ -8,6 +8,8 @@ mod reads;
 mod schema;
 mod sources;
 
+use agent_knowledge::context::IndexContext;
+use agent_knowledge::events;
 use anyhow::Result;
 use axum::{
     Json, Router,
@@ -127,6 +129,7 @@ async fn diagnostics(
 struct Upload {
     sha256: String,
     source_ref: String,
+    context: Option<String>,
 }
 async fn upload(
     State(api): State<App>,
@@ -136,9 +139,53 @@ async fn upload(
     if !valid_sha256(&u.sha256) || id.trim().is_empty() || u.source_ref.trim().is_empty() {
         return Err(bad());
     }
-    let (row, job) = api.catalog.bind(&id, &u.sha256).await?;
+    let context = match IndexContext::new(u.context) {
+        Ok(context) => context,
+        Err(_) => {
+            events::emit(
+                "agent-knowledge",
+                "warn",
+                "index.rejected",
+                json!({"binding_id":id,"stage":"admission","field":"context","reason":"context_limit","limit_bytes":agent_knowledge::context::MAX_BYTES}),
+            );
+            return Ok((StatusCode::BAD_REQUEST, Json(json!({"status_code":400,"detail":"context exceeds 16384 UTF-8 bytes","field":"context","limit_bytes":agent_knowledge::context::MAX_BYTES}))).into_response());
+        }
+    };
+    let key = context.index_key(&u.sha256);
+    let (row, job) = api
+        .catalog
+        .bind(&id, &u.sha256, &context)
+        .await
+        .inspect_err(|error| {
+            events::emit(
+                "agent-knowledge",
+                "warn",
+                if error.0 == StatusCode::CONFLICT {
+                    "index.conflicted"
+                } else {
+                    "index.admission_failed"
+                },
+                json!({"binding_id":id,"index_key":key,"http_status":error.0.as_u16()}),
+            );
+        })?;
+    events::emit(
+        "agent-knowledge",
+        "info",
+        if job.is_some() {
+            "index.accepted"
+        } else {
+            "index.reused"
+        },
+        json!({"binding_id":id,"source_sha256":u.sha256,"index_key":key,"job_id":row["diagnostics"]["job"],"contextual":context.text().is_some(),"status":row["status"]}),
+    );
     if let Some(job) = job {
-        tokio::spawn(api.index(u.sha256, job, u.source_ref));
+        tokio::spawn(api.index(
+            context.index_key(&u.sha256),
+            job,
+            u.source_ref,
+            u.sha256,
+            context,
+        ));
     }
     let code = if row["status"] == "ready" || row["status"] == "partial" {
         StatusCode::OK
@@ -149,6 +196,12 @@ async fn upload(
 }
 async fn remove(State(api): State<App>, Path(id): Path<String>) -> Result<StatusCode, Error> {
     api.remove(&id).await?;
+    events::emit(
+        "agent-knowledge",
+        "info",
+        "index.unbound",
+        json!({"binding_id":id}),
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -189,6 +242,12 @@ async fn serve() -> Result<()> {
         .unwrap_or_else(|_| "8765".into())
         .parse()?;
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
+    events::emit(
+        "agent-knowledge",
+        "info",
+        "service.started",
+        json!({"port":port}),
+    );
     axum::serve(listener, router).await?;
     Ok(())
 }

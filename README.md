@@ -42,6 +42,30 @@ When the status is `ready` or `partial`, connect an MCP client to `http://localh
 
 ## Reuse an index
 
+An upload may include optional `context`, a free-form learning goal and its substantive
+constraints. The native graph extraction harness identifies the essential intent and
+selects necessary supported entities/relationships, including required definitions and
+qualifications. It omits incidental names, unrelated topics and redundant edges. It uses
+the existing bounded extraction/repair calls, without a separate planning model call.
+Omitted, null or blank context preserves general extraction. Context is limited to 16384
+UTF-8 bytes after line-ending normalization and surrounding Unicode whitespace removal.
+
+Contextual variants share work only for identical source bytes and normalized context.
+Upload/status rows return `index_key` and `context_hash` (null for general extraction).
+The source `sha256` and citation text remain unchanged. Hash-addressed status/diagnostic
+routes accept the returned `index_key`; a source SHA addresses only its general index.
+A changed context needs another material ID; reusing one ID for another variant gives
+409. Removing an alias never deletes another context's variant.
+
+All source windows are still read and passage indexes remain complete. Context-specific
+graphs are smaller only if the model selects well; semantic quality and total cost must
+be evaluated on representative sources. Separate contexts can repeat input work and
+passage storage. The optional native `X-Index-Context` header carries unpadded base64url
+UTF-8, leaving the streamed fragment body unchanged. The native receipt confirms the
+context hash; a legacy worker cannot acknowledge contextual extraction. Deploy the catalog
+and native graph worker together, and do not downgrade a catalog containing contextual rows
+to a pre-context binary.
+
 Send `GET /index/status/{sha256}` with the lowercase SHA-256 of the exact Markdown bytes.
 The response contains one field, for example `{"status":"ready"}`. Possible values are
 `missing`, `processing`, `ready`, `partial` and `error`. The lookup reads the catalog and requires no file.
@@ -50,10 +74,24 @@ A browser can compute the digest and ask its application's backend to perform th
 For on-demand indexing, keep the Markdown in your application until a feature needs it. Use
 the PUT above to bind a material ID and start or reuse a job. Concurrent requests for the
 same digest share the job (`202`). A ready or partial duplicate returns `200` without reading the source or starting another model extraction.
-Reusing an ID for different bytes returns `409`. Remove its old binding with
+Reusing an ID for different bytes or context returns `409`. Remove its old binding with
 `DELETE /materials/{id}/index`. Removing the last binding releases both indexes.
 
 ## Indexing diagnostics
+
+Operational events are emitted as one JSON object per stdout line by the catalog, native
+graph worker and passage service. They carry UTC `timestamp`, `service_name`, `level` and
+`event`. Follow `binding_id` to catalog `index_key`/`job_id`, then `job_id`/`storage_key`
+through graph and passage writes. Stage start/finish events include elapsed time; final
+events distinguish complete, partial, failed and superseded jobs. Failed model attempts
+record safe reason/category, window range, attempt and HTTP status where available.
+Input errors distinguish receiving bytes, JSON decoding and incomplete EOF. Recovery and
+cleanup have their own events. Successful fragments do not each generate a log line.
+
+Logs exclude source text, raw context, model output, credentials and source URLs. The
+durable diagnostics below remain the detailed skipped-range ledger; operational logs do
+not replace it. The passage service uses Litestar's queue-based logging handler. Missing
+HTTP access logs do not imply missing indexing events.
 
 `POST /index/status` returns the selected materials with a small `diagnostics` object:
 the indexing attempt's `job`, current `stage`, safe `reason` code and separate `graph`

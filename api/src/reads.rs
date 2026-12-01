@@ -32,6 +32,7 @@ fn generations(materials: &[Value]) -> Vec<Value> {
             json!([
                 m["id"],
                 m["sha256"],
+                m["index_key"],
                 m["status"],
                 m["updated_at"],
                 m["diagnostics"]["job"]
@@ -45,8 +46,10 @@ pub async fn page(s: &Service, headers: &HeaderMap, q: Query, kind: &str) -> Res
     let materials = s.catalog.states(&q.scope).await?;
     let mut hashes = Vec::new();
     for m in &materials {
-        if (m["status"] == "ready" || m["status"] == "partial") && !hashes.contains(&&m["sha256"]) {
-            hashes.push(&m["sha256"]);
+        if (m["status"] == "ready" || m["status"] == "partial")
+            && !hashes.contains(&&m["index_key"])
+        {
+            hashes.push(&m["index_key"]);
         }
     }
     let selector = if graph { &q.node } else { &q.query };
@@ -71,10 +74,11 @@ pub async fn page(s: &Service, headers: &HeaderMap, q: Query, kind: &str) -> Res
         }
         offset = pos.saturating_sub(1);
         limit = pos.checked_add(4).ok_or_else(bad)? - offset;
-        if q.sha256
-            .as_ref()
-            .is_some_and(|h| !hashes.iter().any(|v| v.as_str() == Some(h)))
-        {
+        if q.sha256.as_ref().is_some_and(|h| {
+            !materials
+                .iter()
+                .any(|m| m["sha256"].as_str() == Some(h) && hashes.contains(&&m["index_key"]))
+        }) {
             hashes.clear();
         }
     } else if q.sha256.is_some() {
@@ -148,7 +152,7 @@ fn cited_item(hit: Value, materials: &[Value], graph: bool) -> Result<Value, Err
     };
     let aliases: Vec<_> = materials
         .iter()
-        .filter(|m| (m["status"] == "ready" || m["status"] == "partial") && m["sha256"] == *hash)
+        .filter(|m| (m["status"] == "ready" || m["status"] == "partial") && m["index_key"] == *hash)
         .collect();
     if aliases.is_empty() {
         return Err(Error(StatusCode::BAD_GATEWAY));
@@ -156,7 +160,7 @@ fn cited_item(hit: Value, materials: &[Value], graph: bool) -> Result<Value, Err
     let mut refs = vec![];
     for pos in first..=last {
         for m in &aliases {
-            refs.push(json!({"sha256":hash,"fragment":pos,"id":m["id"]}));
+            refs.push(json!({"sha256":m["sha256"],"fragment":pos,"id":m["id"]}));
         }
     }
     item["references"] = Value::Array(refs);
@@ -199,7 +203,7 @@ mod tests {
 
     #[test]
     fn cursors_follow_material_generation_without_progress_noise() {
-        let original = json!({"id":"lesson","sha256":"hash","status":"processing","updated_at":"stamp","diagnostics":{"job":"job","stage":"source","reason":null,"indexes":{"graph":{"windows":{"completed":null}}}}});
+        let original = json!({"id":"lesson","sha256":"hash","index_key":"hash","status":"processing","updated_at":"stamp","diagnostics":{"job":"job","stage":"source","reason":null,"indexes":{"graph":{"windows":{"completed":null}}}}});
         let stable = generations(std::slice::from_ref(&original));
         let mut progress = original.clone();
         progress["diagnostics"]["stage"] = json!("graph");
@@ -219,12 +223,13 @@ mod tests {
     #[test]
     fn only_ready_selected_aliases_are_cited() -> Result<(), Error> {
         let selected = [
-            json!({"id":"one","status":"ready","sha256":"a"}),
+            json!({"id":"one","status":"ready","sha256":"a","index_key":"a"}),
             json!({"id":"missing","status":"missing"}),
-            json!({"id":"pending","status":"processing","sha256":"a"}),
-            json!({"id":"copy","status":"ready","sha256":"a"}),
+            json!({"id":"pending","status":"processing","sha256":"a","index_key":"a"}),
+            json!({"id":"copy","status":"ready","sha256":"a","index_key":"a"}),
         ];
-        let mut hit = json!({"source":"A","target":"B","sha256":"a","first":2,"last":3});
+        let mut hit =
+            json!({"source":"A","target":"B","sha256":"a","index_key":"a","first":2,"last":3});
         let refs = &cited_item(hit.clone(), &selected, true)?["references"];
         assert_eq!(
             *refs,

@@ -1,4 +1,5 @@
 use crate::{Error, bad};
+use agent_knowledge::context::IndexContext;
 use agent_knowledge::diagnostics::{Diagnostics, Reason, Stage};
 use anyhow::Result;
 use axum::http::StatusCode;
@@ -13,6 +14,18 @@ pub struct Catalog(AnyPool);
 impl Catalog {
     pub async fn open(input: &str) -> Result<Self> {
         let pool = agent_knowledge::database(input).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS contents (hash VARCHAR(64) PRIMARY KEY, state VARCHAR NOT NULL, job VARCHAR NOT NULL, issues VARCHAR NOT NULL, updated VARCHAR NOT NULL)").execute(&pool).await?;
+        for (column, kind) in [("source_sha256", "VARCHAR(64)"), ("context", "VARCHAR")] {
+            if sqlx::query(&format!("SELECT {column} FROM contents LIMIT 0"))
+                .execute(&pool)
+                .await
+                .is_err()
+            {
+                sqlx::query(&format!("ALTER TABLE contents ADD COLUMN {column} {kind}"))
+                    .execute(&pool)
+                    .await?;
+            }
+        }
         let mut tx = pool.begin().await?;
         for ddl in [
             "CREATE TABLE IF NOT EXISTS contents (hash VARCHAR(64) PRIMARY KEY, state VARCHAR NOT NULL, job VARCHAR NOT NULL, issues VARCHAR NOT NULL, updated VARCHAR NOT NULL)",
@@ -87,7 +100,14 @@ impl Catalog {
         Ok(Self(pool))
     }
 
-    pub async fn bind(&self, id: &str, hash: &str) -> Result<(Value, Option<String>), Error> {
+    pub async fn bind(
+        &self,
+        id: &str,
+        source: &str,
+        context: &IndexContext,
+    ) -> Result<(Value, Option<String>), Error> {
+        let key = context.index_key(source);
+        let hash = key.as_str();
         let mut tx = self.0.begin().await?;
         let bound: Option<String> = sqlx::query_scalar("SELECT hash FROM bindings WHERE id=$1")
             .bind(id)
@@ -98,14 +118,16 @@ impl Catalog {
         }
         let job = Uuid::new_v4().simple().to_string();
         let started = sqlx::query(
-            "INSERT INTO contents(hash, state, job, issues, updated)
-             VALUES($1,'processing',$2,'[]',$3)
+            "INSERT INTO contents(hash, state, job, issues, updated, source_sha256, context)
+             VALUES($1,'processing',$2,'[]',$3,$4,$5)
              ON CONFLICT(hash) DO UPDATE SET state='processing', job=excluded.job,
                issues='[]', updated=excluded.updated WHERE contents.state='error'",
         )
         .bind(hash)
         .bind(&job)
         .bind(Utc::now().to_rfc3339())
+        .bind(source)
+        .bind(context.text())
         .execute(&mut *tx)
         .await?
         .rows_affected()
@@ -116,11 +138,18 @@ impl Catalog {
                 .execute(&mut *tx).await?;
         }
         if bound.is_none() {
-            sqlx::query("INSERT INTO bindings(id, hash) VALUES($1,$2)")
+            sqlx::query("INSERT INTO bindings(id, hash) VALUES($1,$2) ON CONFLICT(id) DO NOTHING")
                 .bind(id)
                 .bind(hash)
                 .execute(&mut *tx)
                 .await?;
+        }
+        let actual: String = sqlx::query_scalar("SELECT hash FROM bindings WHERE id=$1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if actual != hash {
+            return Err(Error(StatusCode::CONFLICT));
         }
         let mut row = select_states(&mut tx, &[id]).await?.remove(0);
         row["duplicate"] = json!(!started);
@@ -368,7 +397,7 @@ async fn select_states(db: &mut AnyConnection, ids: &[&str]) -> Result<Vec<Value
         .collect::<Vec<_>>()
         .join(",");
     let sql = format!(
-        "SELECT id, c.hash, state, issues, updated, d.report FROM bindings JOIN contents c USING(hash) LEFT JOIN indexing_diagnostics d ON d.hash=c.hash AND d.job=c.job WHERE id IN ({slots})"
+        "SELECT id, c.hash, c.source_sha256, c.context, state, issues, updated, d.report FROM bindings JOIN contents c USING(hash) LEFT JOIN indexing_diagnostics d ON d.hash=c.hash AND d.job=c.job WHERE id IN ({slots})"
     );
     let mut query = sqlx::query(&sql);
     for id in ids {
@@ -379,7 +408,12 @@ async fn select_states(db: &mut AnyConnection, ids: &[&str]) -> Result<Vec<Value
         let id = row.try_get::<String, _>("id")?;
         let issues: Vec<String> = serde_json::from_str(row.try_get::<&str, _>("issues")?)
             .map_err(|_| Error(StatusCode::INTERNAL_SERVER_ERROR))?;
-        let mut view = json!({"id":id,"sha256":row.try_get::<&str,_>("hash")?,"status":row.try_get::<&str,_>("state")?,
+        let key: String = row.try_get("hash")?;
+        let source: String = row
+            .try_get::<Option<String>, _>("source_sha256")?
+            .unwrap_or_else(|| key.clone());
+        let context = IndexContext::new(row.try_get("context")?).map_err(|_| bad())?;
+        let mut view = json!({"id":id,"sha256":source,"index_key":key,"context_hash":context.hash(),"status":row.try_get::<&str,_>("state")?,
             "issues":issues,"updated_at":row.try_get::<&str,_>("updated")?});
         if let Some(raw) = row.try_get::<Option<String>, _>("report")? {
             view["diagnostics"] =
@@ -404,7 +438,7 @@ mod tests {
     #[tokio::test]
     async fn publication_and_recovery_intent_commit_together() -> Result<()> {
         let db = Catalog::open("sqlite://").await?;
-        let (_, job) = db.bind("lesson", "hash").await?;
+        let (_, job) = db.bind("lesson", "hash", &IndexContext::default()).await?;
         let job = job.unwrap();
         let key = db.start_generation("hash", &job).await?;
         assert!(key.starts_with("job-") && key.len() <= 64);
@@ -433,7 +467,7 @@ mod tests {
             Some("hash")
         );
         db.unbind("lesson").await?;
-        let (_, newer) = db.bind("lesson", "hash").await?;
+        let (_, newer) = db.bind("lesson", "hash", &IndexContext::default()).await?;
         assert!(!db.save("hash", &report, Some("ready")).await?);
         assert!(db.current("hash", &newer.unwrap()).await?);
         Ok(())
@@ -442,17 +476,23 @@ mod tests {
     #[tokio::test]
     async fn duplicates_share_jobs_and_only_the_last_removal_releases_content() -> Result<()> {
         let db = Catalog::open("sqlite://").await?;
-        let (row, job) = db.bind("lesson", "hash").await?;
+        let (row, job) = db.bind("lesson", "hash", &IndexContext::default()).await?;
         assert_eq!(row["duplicate"], false);
-        let (copy, duplicate_job) = db.bind("copy", "hash").await?;
+        let (copy, duplicate_job) = db.bind("copy", "hash", &IndexContext::default()).await?;
         assert_eq!(copy["duplicate"], true);
         assert!(duplicate_job.is_none());
         assert_eq!(
-            db.bind("copy", "other").await.unwrap_err().0,
+            db.bind("copy", "other", &IndexContext::default())
+                .await
+                .unwrap_err()
+                .0,
             StatusCode::CONFLICT
         );
         db.finish("hash", &job.unwrap(), true).await?;
-        assert_eq!(db.bind("copy", "hash").await?.0["status"], "ready");
+        assert_eq!(
+            db.bind("copy", "hash", &IndexContext::default()).await?.0["status"],
+            "ready"
+        );
         assert!(db.unbind("lesson").await?.is_none());
         assert_eq!(db.status_by_hash("hash").await?.as_deref(), Some("ready"));
         assert_eq!(db.unbind("copy").await?.as_deref(), Some("hash"));
@@ -468,7 +508,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let url = format!("sqlite:///{}/state.db", dir.path().display());
         let db = Catalog::open(&url).await?;
-        let (_, job) = db.bind("lesson", "hash").await?;
+        let (_, job) = db.bind("lesson", "hash", &IndexContext::default()).await?;
         let mut report = Diagnostics::queued(job.unwrap());
         report.stage = Stage::Graph;
         report.indexes.graph.state = agent_knowledge::diagnostics::IndexState::Processing;
@@ -486,7 +526,7 @@ mod tests {
             interrupted.indexes.chunks.state,
             agent_knowledge::diagnostics::IndexState::Queued
         );
-        let (_, new_job) = db.bind("lesson", "hash").await?;
+        let (_, new_job) = db.bind("lesson", "hash", &IndexContext::default()).await?;
         db.save("hash", &report, Some("ready")).await?;
         let reset = db.diagnostics("hash").await?.unwrap();
         assert_eq!(Some(reset.job), new_job);
@@ -504,11 +544,11 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let url = format!("sqlite:///{}/state.db", dir.path().display());
         let db = Catalog::open(&url).await?;
-        let (_, old_job) = db.bind("lesson", "hash").await?;
+        let (_, old_job) = db.bind("lesson", "hash", &IndexContext::default()).await?;
         drop(db);
         let db = Catalog::open(&url).await?;
         assert_eq!(db.states(&["lesson".into()]).await?[0]["status"], "error");
-        let (_, new_job) = db.bind("lesson", "hash").await?;
+        let (_, new_job) = db.bind("lesson", "hash", &IndexContext::default()).await?;
         db.finish("hash", &old_job.unwrap(), true).await?;
         assert_eq!(
             db.states(&["lesson".into()]).await?[0]["status"],
@@ -524,13 +564,14 @@ mod tests {
         let db = Catalog::open("sqlite://").await?;
         let mut tx = db.0.begin().await?;
         for i in 0..600 {
-            sqlx::query("INSERT INTO contents VALUES ($1,'error','','[]','')")
+            sqlx::query("INSERT INTO contents(hash,state,job,issues,updated) VALUES ($1,'error','','[]','')")
                 .bind(format!("{i:064x}"))
                 .execute(&mut *tx)
                 .await?;
         }
         tx.commit().await?;
-        db.bind("live", &format!("{:064x}", 0)).await?;
+        db.bind("live", &format!("{:064x}", 0), &IndexContext::default())
+            .await?;
         let mut after = String::new();
         let mut seen = Vec::new();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {

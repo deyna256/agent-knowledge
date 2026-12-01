@@ -53,8 +53,7 @@ impl Sources {
                     && url.password().is_none(),
                 Reason::Source
             );
-            let response = self.client.get(url).send().await?;
-            ensure!(response.status().is_success(), Reason::Source);
+            let response = self.client.get(url).send().await?.error_for_status()?;
             let size = response.content_length().unwrap_or(0);
             ensure!(size <= limit as u64, Reason::DocumentLimit);
             let input = StreamReader::new(response.bytes_stream().map_err(std::io::Error::other));

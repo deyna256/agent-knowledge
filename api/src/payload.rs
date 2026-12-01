@@ -151,6 +151,7 @@ impl Payload {
         client: &reqwest::Client,
         url: &str,
         job: Option<&str>,
+        context: Option<&str>,
     ) -> Result<reqwest::Response> {
         let reader = tokio::fs::File::from_std(self.0.reopen()?);
         let mut request = client
@@ -162,12 +163,22 @@ impl Payload {
         if let Some(job) = job {
             request = request.header("X-Index-Job", job);
         }
+        if let Some(context) = context {
+            let mut value = reqwest::header::HeaderValue::from_str(context)?;
+            value.set_sensitive(true);
+            request = request.header(agent_knowledge::context::HEADER, value);
+        }
         Ok(request.send().await?)
     }
 
-    pub async fn replace(&self, client: &reqwest::Client, url: &str) -> Result<()> {
+    pub async fn replace(
+        &self,
+        client: &reqwest::Client,
+        url: &str,
+        job: Option<&str>,
+    ) -> Result<()> {
         for attempt in 0..2 {
-            let response = match self.send(client, url, None).await {
+            let response = match self.send(client, url, job, None).await {
                 Ok(response) => response.error_for_status(),
                 Err(error) => match error.downcast::<reqwest::Error>() {
                     Ok(error) => Err(error),
@@ -284,7 +295,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}/", listener.local_addr()?);
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
-        payload.replace(&reqwest::Client::new(), &url).await?;
+        payload.replace(&reqwest::Client::new(), &url, None).await?;
         drop(payload);
         server.abort();
         assert!(!path.exists());

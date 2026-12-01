@@ -32,6 +32,21 @@ Before accepting requests, the server reads unused hashes in pages of 256 and re
 
 ## Read context
 
+The catalog's logical extraction identity is distinct from the source digest for a
+contextual request. Nullable source-digest/context metadata preserves legacy rows without
+rewriting their keys. Admission, locks, generation publication/recovery, alias matching and
+cleanup use the extraction identity; source verification and citation SHA use the original
+Markdown digest. Context never changes fragment positions or source passage text. Public
+pagination signatures include the variant identity. The native graph worker receives
+document-local context per call, including repairs; concurrent model calls share no
+mutable context. Its durable receipt includes the context fingerprint for compatibility
+and replay checks. No-context extraction retains the existing prompt and identity.
+
+Structured lifecycle logs correlate the catalog job with the physical generation key.
+They record stage/attempt boundaries and safe classifications, while source/model/context
+content stays out of logs. Persistent receipts and skipped windows remain the source of
+truth for publication and partial extraction; logging failures do not replace job fencing.
+
 Both HTTP and MCP use the same search implementation. It checks the selected IDs, filters to ready or partial hashes, queries the appropriate endpoint and attaches references to the selected materials. Each reference contains a material ID, digest and zero-based fragment position. The API rechecks material state before returning the page. Small job diagnostics accompany the material statuses; detailed skipped ranges are paginated separately. The MCP tools use the input schemas from the public OpenAPI document.
 
 ## External index implementations
