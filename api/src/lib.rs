@@ -1,4 +1,5 @@
 use anyhow::{Result, ensure};
+pub mod diagnostics;
 use sqlx::{AnyPool, any::AnyPoolOptions};
 use std::{
     collections::HashMap,

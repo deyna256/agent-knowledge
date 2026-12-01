@@ -1,4 +1,5 @@
-use crate::{markdown, payload::Payload};
+use crate::markdown;
+use agent_knowledge::diagnostics::Reason;
 use anyhow::{Result, ensure};
 use futures_util::TryStreamExt;
 use reqwest::{Client, Url};
@@ -43,23 +44,23 @@ impl Sources {
         })
     }
 
-    pub async fn prepare(&self, reference: String, digest: String) -> Result<Payload> {
+    pub async fn prepare(&self, reference: String, digest: String) -> Result<std::fs::File> {
         let limit = self.limit;
         if let Ok(url) = Url::parse(&reference) {
             ensure!(
                 self.origin.as_ref() == Some(&url.origin())
                     && url.username().is_empty()
                     && url.password().is_none(),
-                "Source origin is not allowed"
+                Reason::Source
             );
             let response = self.client.get(url).send().await?;
-            ensure!(response.status().is_success(), "Source fetch failed");
+            ensure!(response.status().is_success(), Reason::Source);
             let size = response.content_length().unwrap_or(0);
-            ensure!(size <= limit as u64, "Source too large");
+            ensure!(size <= limit as u64, Reason::DocumentLimit);
             let input = StreamReader::new(response.bytes_stream().map_err(std::io::Error::other));
             return stage(input, &digest, limit).await;
         }
-        ensure!(!reference.starts_with("//"), "Invalid source reference");
+        ensure!(!reference.starts_with("//"), Reason::Source);
         let root = self.directory.clone();
         let file =
             tokio::task::spawn_blocking(move || markdown::local_file(&root, &reference, limit))
@@ -69,26 +70,30 @@ impl Sources {
 }
 
 // Both transports follow the same byte limit and digest check, including unknown-length bodies.
-async fn stage(mut input: impl AsyncRead + Unpin, digest: &str, limit: usize) -> Result<Payload> {
-    let mut snapshot = tokio::fs::File::from_std(tempfile::tempfile()?);
+async fn stage(
+    mut input: impl AsyncRead + Unpin,
+    digest: &str,
+    limit: usize,
+) -> Result<std::fs::File> {
+    let mut snapshot =
+        tokio::fs::File::from_std(tempfile::tempfile().map_err(|_| Reason::Storage)?);
     let mut hasher = Sha256::new();
     let mut remaining = limit;
     let mut buf = vec![0; 64 * 1024];
     loop {
-        let n = input.read(&mut buf).await?;
+        let n = input.read(&mut buf).await.map_err(|_| Reason::Source)?;
         if n == 0 {
             break;
         }
-        ensure!(n <= remaining, "Source too large");
+        ensure!(n <= remaining, Reason::DocumentLimit);
         remaining -= n;
         hasher.update(&buf[..n]);
-        snapshot.write_all(&buf[..n]).await?;
+        snapshot
+            .write_all(&buf[..n])
+            .await
+            .map_err(|_| Reason::Storage)?;
     }
-    ensure!(
-        format!("{:x}", hasher.finalize()) == digest,
-        "digest mismatch"
-    );
-    snapshot.flush().await?;
-    let file = snapshot.into_std().await;
-    tokio::task::spawn_blocking(move || Payload::prepare(file, limit * 4)).await?
+    ensure!(format!("{:x}", hasher.finalize()) == digest, Reason::Digest);
+    snapshot.flush().await.map_err(|_| Reason::Storage)?;
+    Ok(snapshot.into_std().await)
 }

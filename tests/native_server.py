@@ -2,6 +2,7 @@ import os
 import socket
 import subprocess
 import time
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -24,11 +25,18 @@ def native_server(name="agent-knowledge", **settings):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
+
+    def identify_job(request):
+        if name == "agent-knowledge-graph" and request.method == "PUT":
+            request.headers.setdefault("X-Index-Job", uuid.uuid4().hex)
+
     with (
         subprocess.Popen(
             [binary], env={**os.environ, **settings, "AK_HOST": "127.0.0.1", "AK_PORT": str(port)}
         ) as proc,
-        httpx.Client(base_url=f"http://127.0.0.1:{port}") as client,
+        httpx.Client(
+            base_url=f"http://127.0.0.1:{port}", event_hooks={"request": [identify_job]}
+        ) as client,
     ):
         try:
             deadline = time.monotonic() + 6

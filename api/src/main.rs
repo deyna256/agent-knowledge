@@ -11,7 +11,7 @@ mod sources;
 use anyhow::Result;
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -58,7 +58,7 @@ struct Scope {
     scope: Vec<String>,
 }
 async fn status(State(s): State<App>, Json(q): Json<Scope>) -> Result<Json<Vec<Value>>, Error> {
-    Ok(Json(s.catalog.states(&q.scope).await?))
+    Ok(Json(s.states(&q.scope).await?))
 }
 fn valid_sha256(hash: &str) -> bool {
     hash.len() == 64
@@ -81,6 +81,48 @@ async fn status_by_hash(
     ))
 }
 #[derive(Deserialize)]
+struct DiagnosticQuery {
+    job: String,
+    cursor: Option<String>,
+}
+async fn diagnostics(
+    State(api): State<App>,
+    Path(hash): Path<String>,
+    Query(q): Query<DiagnosticQuery>,
+) -> Result<impl IntoResponse, Error> {
+    if !valid_sha256(&hash) {
+        return Err(bad());
+    }
+    let report = api
+        .catalog
+        .diagnostics(&hash)
+        .await?
+        .ok_or(Error(StatusCode::NOT_FOUND))?;
+    if report.job != q.job {
+        return Err(bad());
+    }
+    let page = api
+        .graph
+        .diagnostics(&hash, &q.job, q.cursor.as_deref())
+        .await
+        .map_err(|error| {
+            if error
+                .downcast_ref::<reqwest::Error>()
+                .and_then(reqwest::Error::status)
+                == Some(StatusCode::BAD_REQUEST)
+            {
+                bad()
+            } else {
+                Error(StatusCode::BAD_GATEWAY)
+            }
+        })?
+        .ok_or(Error(StatusCode::NOT_FOUND))?;
+    if !api.catalog.current(&hash, &q.job).await? {
+        return Err(bad());
+    }
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(page)))
+}
+#[derive(Deserialize)]
 struct Upload {
     sha256: String,
     source_ref: String,
@@ -97,7 +139,7 @@ async fn upload(
     if let Some(job) = job {
         tokio::spawn(api.index(u.sha256, job, u.source_ref));
     }
-    let code = if row["status"] == "ready" {
+    let code = if row["status"] == "ready" || row["status"] == "partial" {
         StatusCode::OK
     } else {
         StatusCode::ACCEPTED
@@ -111,7 +153,18 @@ async fn remove(State(api): State<App>, Path(id): Path<String>) -> Result<Status
 
 fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--parse-markdown") {
-        return payload::parse_stdio();
+        if let Err(error) = payload::parse_stdio() {
+            std::process::exit(
+                if error.downcast_ref::<agent_knowledge::diagnostics::Reason>()
+                    == Some(&agent_knowledge::diagnostics::Reason::DocumentLimit)
+                {
+                    42
+                } else {
+                    43
+                },
+            );
+        }
+        return Ok(());
     }
     serve()
 }
@@ -123,6 +176,7 @@ async fn serve() -> Result<()> {
     let router = Router::new()
         .route("/index/status", post(status))
         .route("/index/status/{sha256}", get(status_by_hash))
+        .route("/index/diagnostics/{sha256}", get(diagnostics))
         .route("/materials/{id}/index", put(upload).delete(remove))
         .route("/chunks", post(reads::http_chunks))
         .route("/graph", post(reads::http_graph))

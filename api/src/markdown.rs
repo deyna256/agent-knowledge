@@ -588,7 +588,10 @@ pub fn local_file(root: &Path, source: &str, limit: usize) -> Result<File> {
     );
     let file = File::open(path)?;
     let length = file.metadata()?.len();
-    ensure!(length <= limit as u64, "file too large");
+    ensure!(
+        length <= limit as u64,
+        agent_knowledge::diagnostics::Reason::DocumentLimit
+    );
     Ok(file)
 }
 

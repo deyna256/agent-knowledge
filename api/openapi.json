@@ -37,10 +37,12 @@
         },
         "responses": {
           "200": {
-            "description": "Request fulfilled, document follows",
+            "description": "Reused ready or partial index. No new extraction is started.",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/BindResponse"
+                }
               }
             }
           },
@@ -48,7 +50,14 @@
             "$ref": "#/components/responses/BadRequest"
           },
           "202": {
-            "description": "Indexing is in progress"
+            "description": "Indexing is queued or processing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BindResponse"
+                }
+              }
+            }
           },
           "409": {
             "description": "Material ID is already bound to another digest"
@@ -112,20 +121,14 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "required": [
-                    "status"
-                  ],
                   "properties": {
                     "status": {
-                      "type": "string",
-                      "enum": [
-                        "missing",
-                        "processing",
-                        "ready",
-                        "error"
-                      ]
+                      "$ref": "#/components/schemas/IndexStatus"
                     }
-                  }
+                  },
+                  "required": [
+                    "status"
+                  ]
                 }
               }
             }
@@ -155,14 +158,14 @@
         },
         "responses": {
           "200": {
-            "description": "Request fulfilled, document follows",
+            "description": "Status and bounded diagnostics for the selected materials.",
             "content": {
               "application/json": {
                 "schema": {
+                  "type": "array",
                   "items": {
-                    "type": "object"
-                  },
-                  "type": "array"
+                    "$ref": "#/components/schemas/MaterialStatus"
+                  }
                 }
               }
             }
@@ -204,7 +207,18 @@
           }
         },
         "deprecated": false,
-        "description": "Find passages, browse in order or open a citation."
+        "description": "Find passages, browse in order or open a citation. Ready and partial materials are available; inspect materials diagnostics for incomplete graph coverage.",
+        "parameters": [
+          {
+            "name": "X-Material-IDs",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Trusted application supplies a JSON array of permitted material IDs. Required for non-empty scope; every selected ID must be permitted."
+          }
+        ]
       }
     },
     "/graph": {
@@ -237,7 +251,76 @@
           }
         },
         "deprecated": false,
-        "description": "Explore entities and relationships with source citations."
+        "description": "Explore entities and relationships with source citations. Ready and partial materials are available; inspect materials diagnostics for incomplete graph coverage.",
+        "parameters": [
+          {
+            "name": "X-Material-IDs",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Trusted application supplies a JSON array of permitted material IDs. Required for non-empty scope; every selected ID must be permitted."
+          }
+        ]
+      }
+    },
+    "/index/diagnostics/{sha256}": {
+      "get": {
+        "summary": "Read skipped graph-window diagnostics",
+        "description": "Trusted application endpoint, like status-by-hash. Apply user access checks before forwarding browser requests. Requires the exact job from material diagnostics; stale jobs/cursors are rejected. No source text or credentials are returned.",
+        "operationId": "IndexDiagnostics",
+        "parameters": [
+          {
+            "name": "sha256",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          },
+          {
+            "name": "job",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of skipped graph windows.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiagnosticPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed digest or cursor, or a job/cursor from another indexing attempt."
+          },
+          "404": {
+            "description": "No matching diagnostics are available."
+          },
+          "502": {
+            "description": "The private index is unavailable or returned invalid diagnostics."
+          },
+          "503": {
+            "description": "The catalog is unavailable."
+          }
+        }
       }
     }
   },
@@ -335,18 +418,23 @@
         "title": "GraphQuery"
       },
       "MCPToolResult": {
+        "type": "object",
         "properties": {
-          "content": {},
-          "structured_content": {},
+          "content": {
+            "type": "string",
+            "description": "JSON text of the same read page."
+          },
+          "structured_content": {
+            "$ref": "#/components/schemas/ReadPage"
+          },
           "is_error": {
-            "type": "boolean",
-            "default": false
+            "type": "boolean"
           },
           "meta": {
-            "oneOf": [
+            "anyOf": [
               {
-                "additionalProperties": {},
-                "type": "object"
+                "type": "object",
+                "additionalProperties": true
               },
               {
                 "type": "null"
@@ -354,11 +442,13 @@
             ]
           }
         },
-        "type": "object",
         "required": [
-          "content"
+          "content",
+          "structured_content",
+          "is_error",
+          "meta"
         ],
-        "title": "MCPToolResult"
+        "description": "HTTP read envelope. Native MCP tools return the page under structuredContent."
       },
       "Scope": {
         "properties": {
@@ -390,6 +480,444 @@
           "source_ref"
         ],
         "title": "Upload"
+      },
+      "IndexStatus": {
+        "type": "string",
+        "enum": [
+          "missing",
+          "processing",
+          "ready",
+          "partial",
+          "error"
+        ]
+      },
+      "DiagnosticReason": {
+        "type": "string",
+        "enum": [
+          "source",
+          "digest",
+          "document_limit",
+          "parser",
+          "invalid_output",
+          "model_unavailable",
+          "model_refused",
+          "model_configuration",
+          "index",
+          "storage",
+          "input",
+          "interrupted",
+          "all_windows_failed",
+          "no_usable_facts"
+        ],
+        "description": "Stable reason code. Contains no source text, model output or credentials."
+      },
+      "DiagnosticStage": {
+        "type": "string",
+        "enum": [
+          "queued",
+          "source",
+          "parsing",
+          "graph",
+          "chunks",
+          "done",
+          "error"
+        ]
+      },
+      "IndexOutcome": {
+        "type": "string",
+        "enum": [
+          "queued",
+          "processing",
+          "complete",
+          "partial",
+          "error"
+        ]
+      },
+      "WindowCounts": {
+        "type": "object",
+        "properties": {
+          "total": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "completed": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "empty": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "skipped": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          }
+        },
+        "required": [
+          "total",
+          "completed",
+          "empty",
+          "skipped"
+        ],
+        "description": "Counts extraction windows, not source fragments. Unknown values are null. Empty windows are a subset of completed windows. Complete/partial results satisfy completed + skipped = total; interrupted work may have unknown totals or unfinished windows."
+      },
+      "IndexReport": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "$ref": "#/components/schemas/IndexOutcome"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DiagnosticReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "windows": {
+            "$ref": "#/components/schemas/WindowCounts"
+          }
+        },
+        "required": [
+          "state",
+          "reason",
+          "windows"
+        ]
+      },
+      "GraphReport": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/IndexReport"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "job": {
+                "type": "string",
+                "description": "Opaque indexing attempt identifier."
+              }
+            },
+            "required": [
+              "job"
+            ]
+          }
+        ]
+      },
+      "IndexDiagnostics": {
+        "type": "object",
+        "properties": {
+          "job": {
+            "type": "string"
+          },
+          "stage": {
+            "$ref": "#/components/schemas/DiagnosticStage"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DiagnosticReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "indexes": {
+            "type": "object",
+            "properties": {
+              "graph": {
+                "$ref": "#/components/schemas/IndexReport"
+              },
+              "chunks": {
+                "$ref": "#/components/schemas/IndexReport"
+              }
+            },
+            "required": [
+              "graph",
+              "chunks"
+            ]
+          }
+        },
+        "required": [
+          "job",
+          "stage",
+          "reason",
+          "indexes"
+        ],
+        "description": "One indexing attempt. Shared by aliases of the same digest. New attempts reset previous counters. A complete passage index may accompany a partial graph."
+      },
+      "MissingMaterialStatus": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "status": {
+            "const": "missing",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "status"
+        ]
+      },
+      "BoundMaterialStatus": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "processing",
+              "ready",
+              "partial",
+              "error"
+            ]
+          },
+          "issues": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "diagnostics": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IndexDiagnostics"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "sha256",
+          "status",
+          "issues",
+          "updated_at"
+        ],
+        "description": "Partial results are available for queries but have skipped graph windows. Historical rows may have no diagnostics."
+      },
+      "MaterialStatus": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/MissingMaterialStatus"
+          },
+          {
+            "$ref": "#/components/schemas/BoundMaterialStatus"
+          }
+        ]
+      },
+      "BindResponse": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/BoundMaterialStatus"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "duplicate": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "duplicate"
+            ]
+          }
+        ]
+      },
+      "SkippedWindow": {
+        "type": "object",
+        "properties": {
+          "first": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "last": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "reason": {
+            "$ref": "#/components/schemas/DiagnosticReason"
+          },
+          "attempts": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3
+          }
+        },
+        "required": [
+          "first",
+          "last",
+          "reason",
+          "attempts"
+        ],
+        "description": "Inclusive zero-based fragment range; last >= first. Attempts count actual model requests for this window. Contains no passage or model text."
+      },
+      "DiagnosticPage": {
+        "type": "object",
+        "properties": {
+          "job": {
+            "type": "string"
+          },
+          "report": {
+            "$ref": "#/components/schemas/GraphReport"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SkippedWindow"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "job",
+          "report",
+          "items",
+          "next_cursor"
+        ],
+        "description": "A bounded page of skipped graph windows, tied to one digest and indexing attempt. Follow next_cursor without changing job or digest."
+      },
+      "Citation": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "fragment": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "id",
+          "sha256",
+          "fragment"
+        ]
+      },
+      "ChunkItem": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string"
+          },
+          "section": {
+            "type": "string"
+          },
+          "references": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Citation"
+            }
+          }
+        },
+        "required": [
+          "text",
+          "section",
+          "references"
+        ]
+      },
+      "GraphItem": {
+        "type": "object",
+        "properties": {
+          "source": {
+            "type": "string"
+          },
+          "target": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": "string"
+          },
+          "references": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Citation"
+            }
+          }
+        },
+        "required": [
+          "source",
+          "target",
+          "description",
+          "references"
+        ]
+      },
+      "ReadPage": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/ChunkItem"
+                },
+                {
+                  "$ref": "#/components/schemas/GraphItem"
+                }
+              ]
+            }
+          },
+          "materials": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MaterialStatus"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "materials",
+          "next_cursor"
+        ],
+        "description": "Both ready and partial materials can be queried. Material diagnostics disclose graph coverage. Unavailable materials are reported without contributing items."
       }
     },
     "responses": {

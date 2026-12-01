@@ -1,4 +1,5 @@
-use super::{Error, input::Fragment};
+use super::input::Fragment;
+use agent_knowledge::diagnostics::Reason;
 use anyhow::Result;
 use reqwest::{Client, Url};
 use serde_json::{Value, json};
@@ -78,6 +79,13 @@ struct Relationship {
     target: String,
     description: String,
 }
+pub struct Outcome {
+    pub first: i32,
+    pub last: i32,
+    pub attempts: u32,
+    pub facts: Result<Vec<Fact>, Reason>,
+}
+
 pub struct Model {
     client: Client,
     url: Url,
@@ -102,7 +110,13 @@ impl Model {
             prompt: PROMPT.replace("{entity_types}", TYPES),
         })
     }
-    pub async fn extract(&self, w: Window) -> Result<Vec<Fact>, Error> {
+    pub async fn extract(&self, w: Window) -> Outcome {
+        let finish = |facts, attempts| Outcome {
+            first: w.first,
+            last: w.last,
+            attempts,
+            facts,
+        };
         let passage = if w.section.is_empty() {
             w.text
         } else {
@@ -130,7 +144,7 @@ impl Model {
                                 .is_some_and(|s| !s.trim().is_empty())
                                 || choice["finish_reason"] == "content_filter"
                             {
-                                return Err(Error::Extraction);
+                                return finish(Err(Reason::ModelRefused), attempt + 1);
                             }
                             if choice["finish_reason"] != "stop" {
                                 Err("Return a complete extraction without truncation.")
@@ -143,10 +157,10 @@ impl Model {
                         Err(_) => Err("Return a valid chat completion response."),
                     };
                     match parsed {
-                        Ok(facts) => return Ok(facts),
+                        Ok(facts) => return finish(Ok(facts), attempt + 1),
                         Err(reason) => {
                             if attempt == 2 {
-                                return Err(Error::Extraction);
+                                return finish(Err(Reason::InvalidOutput), attempt + 1);
                             }
                             request["messages"] = json!([
                                 {"role":"system","content":self.prompt},
@@ -159,9 +173,9 @@ impl Model {
                     }
                 }
                 Ok(r) if !matches!(r.status().as_u16(), 408 | 409 | 429 | 500..=599) => {
-                    return Err(Error::Model);
+                    return finish(Err(Reason::ModelConfiguration), attempt + 1);
                 }
-                _ if attempt == 2 => return Err(Error::Model),
+                _ if attempt == 2 => return finish(Err(Reason::ModelUnavailable), attempt + 1),
                 _ => tokio::time::sleep(Duration::from_secs(1 << attempt)).await,
             }
         }

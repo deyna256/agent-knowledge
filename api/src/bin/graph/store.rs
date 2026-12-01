@@ -1,4 +1,5 @@
 use super::{Error, model::Fact};
+use agent_knowledge::diagnostics::{DiagnosticPage, GraphReport, IndexState, SkippedWindow};
 use serde::Deserialize;
 use sqlx::{AnyPool, Row};
 use std::io::{BufRead, BufReader};
@@ -23,51 +24,182 @@ pub async fn open(url: &str) -> anyhow::Result<AnyPool> {
     sqlx::query("CREATE INDEX IF NOT EXISTS ix_facts_hash ON facts(hash)")
         .execute(&db)
         .await?;
+    for ddl in [
+        "CREATE TABLE IF NOT EXISTS graph_reports (hash VARCHAR(64) PRIMARY KEY, job VARCHAR NOT NULL, report VARCHAR NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS graph_skips (hash VARCHAR(64) NOT NULL, job VARCHAR NOT NULL, first_pos INTEGER NOT NULL, last_pos INTEGER NOT NULL, reason VARCHAR NOT NULL, attempts INTEGER NOT NULL, PRIMARY KEY(hash,first_pos))",
+    ] {
+        sqlx::query(ddl).execute(&db).await?;
+    }
     Ok(db)
 }
-pub async fn publish(db: &AnyPool, hash: &str, file: std::fs::File) -> Result<(), Error> {
+pub async fn publish(
+    db: &AnyPool,
+    hash: &str,
+    file: std::fs::File,
+    skips: std::fs::File,
+    report: &GraphReport,
+) -> Result<(), Error> {
     let mut tx = db.begin().await?;
-    sqlx::query("DELETE FROM facts WHERE hash=$1")
+    if report.result.state != IndexState::Error {
+        sqlx::query("DELETE FROM facts WHERE hash=$1")
+            .bind(hash)
+            .execute(&mut *tx)
+            .await?;
+        let mut lines = BufReader::new(file).lines();
+        loop {
+            let mut rows = Vec::new();
+            let mut bytes = 0;
+            while rows.len() < 128 && bytes < 64 * 1024 {
+                let Some(line) = lines.next() else { break };
+                let line = line?;
+                bytes += line.len();
+                rows.push(serde_json::from_str::<Fact>(&line).map_err(|_| Error::Storage)?);
+            }
+            if rows.is_empty() {
+                break;
+            }
+            let values = (0..rows.len())
+                .map(|i| {
+                    let n = 5 * i + 2;
+                    format!("($1,${n},${},${},${},${})", n + 1, n + 2, n + 3, n + 4)
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "INSERT INTO facts (hash,pos,last_pos,source,target,description) VALUES {values}"
+            );
+            let mut q = sqlx::query(&sql).bind(hash);
+            for f in rows {
+                q = q
+                    .bind(f.first)
+                    .bind(f.last)
+                    .bind(f.source)
+                    .bind(f.target)
+                    .bind(f.description);
+            }
+            q.execute(&mut *tx).await?;
+        }
+    }
+    sqlx::query("DELETE FROM graph_skips WHERE hash=$1")
         .bind(hash)
         .execute(&mut *tx)
         .await?;
-    let mut lines = BufReader::new(file).lines();
-    loop {
-        let mut rows = Vec::new();
-        let mut bytes = 0;
-        while rows.len() < 128 && bytes < 64 * 1024 {
-            let Some(line) = lines.next() else { break };
-            let line = line?;
-            bytes += line.len();
-            rows.push(serde_json::from_str::<Fact>(&line).map_err(|_| Error::Storage)?);
+    for line in BufReader::new(skips).lines() {
+        let row: SkippedWindow = serde_json::from_str(&line?).map_err(|_| Error::Storage)?;
+        sqlx::query("INSERT INTO graph_skips VALUES ($1,$2,$3,$4,$5,$6)")
+            .bind(hash)
+            .bind(&report.job)
+            .bind(row.first)
+            .bind(row.last)
+            .bind(serde_json::to_string(&row.reason).map_err(|_| Error::Storage)?)
+            .bind(row.attempts as i32)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("INSERT INTO graph_reports VALUES ($1,$2,$3) ON CONFLICT(hash) DO UPDATE SET job=excluded.job,report=excluded.report")
+        .bind(hash).bind(&report.job).bind(serde_json::to_string(report).map_err(|_| Error::Storage)?)
+        .execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn report(db: &AnyPool, hash: &str, job: &str) -> Result<Option<GraphReport>, Error> {
+    let raw: Option<String> =
+        sqlx::query_scalar("SELECT report FROM graph_reports WHERE hash=$1 AND job=$2")
+            .bind(hash)
+            .bind(job)
+            .fetch_optional(db)
+            .await?;
+    raw.map(|raw| serde_json::from_str(&raw).map_err(|_| Error::Storage))
+        .transpose()
+}
+
+pub async fn page(
+    db: &AnyPool,
+    hash: &str,
+    report: GraphReport,
+    cursor: Option<&str>,
+) -> Result<DiagnosticPage, Error> {
+    let after: i32 = match cursor {
+        Some(token) => {
+            let (job, position) = token.split_once(':').ok_or(Error::Input)?;
+            if job != report.job {
+                return Err(Error::Input);
+            }
+            let position: i32 = position.parse().map_err(|_| Error::Input)?;
+            if position < 0 {
+                return Err(Error::Input);
+            }
+            position
         }
-        if rows.is_empty() {
-            break;
-        }
-        let values = (0..rows.len())
-            .map(|i| {
-                let n = 5 * i + 2;
-                format!("($1,${n},${},${},${},${})", n + 1, n + 2, n + 3, n + 4)
+        None => -1,
+    };
+    if report.result.state == IndexState::Processing {
+        return Ok(DiagnosticPage {
+            job: report.job.clone(),
+            report,
+            items: Vec::new(),
+            next_cursor: None,
+        });
+    }
+    let mut tx = db.begin().await?;
+    let generation: Option<String> =
+        sqlx::query_scalar("SELECT job FROM graph_reports WHERE hash=$1")
+            .bind(hash)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if generation.as_deref() != Some(&report.job) {
+        return Err(Error::Input);
+    }
+    let rows = sqlx::query("SELECT first_pos,last_pos,reason,attempts FROM graph_skips WHERE hash=$1 AND job=$2 AND first_pos>$3 ORDER BY first_pos LIMIT 101")
+        .bind(hash).bind(&report.job).bind(after).fetch_all(&mut *tx).await?;
+    let mut items = rows
+        .into_iter()
+        .map(|row| {
+            let reason: String = row.try_get("reason")?;
+            Ok(SkippedWindow {
+                first: row.try_get("first_pos")?,
+                last: row.try_get("last_pos")?,
+                reason: serde_json::from_str(&reason).map_err(|_| Error::Storage)?,
+                attempts: row.try_get::<i32, _>("attempts")? as u32,
             })
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "INSERT INTO facts (hash,pos,last_pos,source,target,description) VALUES {values}"
-        );
-        let mut q = sqlx::query(&sql).bind(hash);
-        for f in rows {
-            q = q
-                .bind(f.first)
-                .bind(f.last)
-                .bind(f.source)
-                .bind(f.target)
-                .bind(f.description);
-        }
-        q.execute(&mut *tx).await?;
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let generation: Option<String> =
+        sqlx::query_scalar("SELECT job FROM graph_reports WHERE hash=$1")
+            .bind(hash)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if generation.as_deref() != Some(&report.job) {
+        return Err(Error::Input);
+    }
+    tx.commit().await?;
+    let next_cursor = if items.len() > 100 {
+        items.truncate(100);
+        Some(format!("{}:{}", report.job, items.last().unwrap().first))
+    } else {
+        None
+    };
+    Ok(DiagnosticPage {
+        job: report.job.clone(),
+        report,
+        items,
+        next_cursor,
+    })
+}
+
+pub async fn remove(db: &AnyPool, hash: &str) -> Result<(), Error> {
+    let mut tx = db.begin().await?;
+    for table in ["facts", "graph_reports", "graph_skips"] {
+        sqlx::query(&format!("DELETE FROM {table} WHERE hash=$1"))
+            .bind(hash)
+            .execute(&mut *tx)
+            .await?;
     }
     tx.commit().await?;
     Ok(())
 }
+
 pub async fn search(db: &AnyPool, s: Search) -> Result<Vec<Hit>, Error> {
     if s.offset < 0 || s.limit < 1 {
         return Err(Error::Input);
@@ -136,7 +268,13 @@ mod tests {
         }
         writeln!(file, "invalid row").unwrap();
         file.rewind().unwrap();
-        assert!(publish(&db, "key", file).await.is_err());
+        let mut report = GraphReport::started("test".into());
+        report.result.state = IndexState::Complete;
+        assert!(
+            publish(&db, "key", file, tempfile::tempfile().unwrap(), &report)
+                .await
+                .is_err()
+        );
         let rows = search(
             &db,
             Search {

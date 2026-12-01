@@ -209,6 +209,10 @@ def test_https_origin_and_index_connections(tmp_path, monkeypatch):
         reject_chunks = True
 
         def do_GET(self):
+            if self.path.startswith("/graph/"):
+                # This legacy adapter has no diagnostics route.
+                self.send_error(404)
+                return
             seen.append(self.path)
             if self.path == "/redirect":
                 self.send_response(302)

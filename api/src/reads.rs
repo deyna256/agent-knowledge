@@ -25,20 +25,34 @@ fn selected(headers: &HeaderMap, ids: &[String]) -> Result<(), Error> {
     }
     Ok(())
 }
+fn generations(materials: &[Value]) -> Vec<Value> {
+    materials
+        .iter()
+        .map(|m| {
+            json!([
+                m["id"],
+                m["sha256"],
+                m["status"],
+                m["updated_at"],
+                m["diagnostics"]["job"]
+            ])
+        })
+        .collect()
+}
 pub async fn page(s: &Service, headers: &HeaderMap, q: Query, kind: &str) -> Result<Value, Error> {
     selected(headers, &q.scope)?;
     let graph = kind == "graph";
     let materials = s.catalog.states(&q.scope).await?;
     let mut hashes = Vec::new();
     for m in &materials {
-        if m["status"] == "ready" && !hashes.contains(&&m["sha256"]) {
+        if (m["status"] == "ready" || m["status"] == "partial") && !hashes.contains(&&m["sha256"]) {
             hashes.push(&m["sha256"]);
         }
     }
     let selector = if graph { &q.node } else { &q.query };
     let sig = format!(
         "{:x}",
-        Sha256::digest(serde_json::to_vec(&(kind, selector, &materials)).unwrap())
+        Sha256::digest(serde_json::to_vec(&(kind, selector, generations(&materials))).unwrap())
     );
     let sig = &sig[..24];
     let size = if !graph && selector.is_some() { 5 } else { 20 };
@@ -97,7 +111,7 @@ pub async fn page(s: &Service, headers: &HeaderMap, q: Query, kind: &str) -> Res
         .into_iter()
         .map(|hit| cited_item(hit, &materials, graph))
         .collect::<Result<Vec<_>, _>>()?;
-    if materials != s.catalog.states(&q.scope).await? {
+    if generations(&materials) != generations(&s.catalog.states(&q.scope).await?) {
         return Err(bad());
     }
     Ok(json!({"items":items,"materials":materials,"next_cursor":cursor}))
@@ -121,7 +135,7 @@ fn cited_item(hit: Value, materials: &[Value], graph: bool) -> Result<Value, Err
     };
     let aliases: Vec<_> = materials
         .iter()
-        .filter(|m| m["status"] == "ready" && m["sha256"] == *hash)
+        .filter(|m| (m["status"] == "ready" || m["status"] == "partial") && m["sha256"] == *hash)
         .collect();
     if aliases.is_empty() {
         return Err(Error(StatusCode::BAD_GATEWAY));
@@ -169,6 +183,25 @@ pub async fn http_graph(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursors_follow_material_generation_without_progress_noise() {
+        let original = json!({"id":"lesson","sha256":"hash","status":"processing","updated_at":"stamp","diagnostics":{"job":"job","stage":"source","reason":null,"indexes":{"graph":{"windows":{"completed":null}}}}});
+        let stable = generations(std::slice::from_ref(&original));
+        let mut progress = original.clone();
+        progress["diagnostics"]["stage"] = json!("graph");
+        progress["diagnostics"]["reason"] = json!("input");
+        progress["diagnostics"]["indexes"]["graph"]["windows"]["completed"] = json!(3);
+        assert_eq!(stable, generations(&[progress]));
+        for key in ["id", "sha256", "status", "updated_at"] {
+            let mut changed = original.clone();
+            changed[key] = json!("changed");
+            assert_ne!(stable, generations(&[changed]));
+        }
+        let mut changed = original;
+        changed["diagnostics"]["job"] = json!("next-job");
+        assert_ne!(stable, generations(&[changed]));
+    }
 
     #[test]
     fn only_ready_selected_aliases_are_cited() -> Result<(), Error> {

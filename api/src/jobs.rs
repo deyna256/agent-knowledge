@@ -1,5 +1,9 @@
+use crate::payload::Payload;
 use crate::{App, Error, catalog::Catalog, endpoint::Endpoint, sources::Sources};
-use agent_knowledge::DigestLocks;
+use agent_knowledge::{
+    DigestLocks,
+    diagnostics::{Diagnostics, IndexState, Reason, Stage},
+};
 use anyhow::Result;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -39,24 +43,139 @@ impl Service {
         let _slot = self.slots.acquire().await.expect("open file slots");
         let lock = self.writers.for_digest(&hash);
         let _writer = lock.lock().await;
-        let success = self.build(&hash, &job, source).await.is_ok();
-        if self.catalog.finish(&hash, &job, success).await.is_err() {
+        let mut report = Diagnostics::queued(job.clone());
+        let result = self.build(&hash, &job, source, &mut report).await;
+        let state = match result {
+            Ok(()) => {
+                report.stage = Stage::Done;
+                if report.indexes.graph.state == IndexState::Partial {
+                    "partial"
+                } else {
+                    "ready"
+                }
+            }
+            Err(error) => {
+                let reason = error
+                    .downcast_ref::<Reason>()
+                    .copied()
+                    .unwrap_or(Reason::Index);
+                match report.stage {
+                    Stage::Graph => {
+                        report.indexes.graph.state = IndexState::Error;
+                        report.indexes.graph.reason.get_or_insert(reason);
+                    }
+                    Stage::Chunks => {
+                        report.indexes.chunks.state = IndexState::Error;
+                        report.indexes.chunks.reason = Some(reason);
+                    }
+                    _ => {}
+                }
+                report.stage = Stage::Error;
+                report.reason = Some(reason);
+                "error"
+            }
+        };
+        if self
+            .catalog
+            .save(&hash, &report, Some(state))
+            .await
+            .is_err()
+        {
             eprintln!("failed to record indexing result");
         }
     }
 
-    async fn build(&self, hash: &str, job: &str, source: String) -> Result<()> {
+    async fn build(
+        &self,
+        hash: &str,
+        job: &str,
+        source: String,
+        report: &mut Diagnostics,
+    ) -> Result<()> {
         if !self.catalog.current(hash, job).await? {
             return Ok(());
         }
-        let payload = self.sources.prepare(source, hash.to_owned()).await?;
-        for endpoint in [&self.graph, &self.chunks] {
-            if !self.catalog.current(hash, job).await? {
-                return Ok(());
-            }
-            endpoint.replace(hash, &payload).await?;
+        report.stage = Stage::Source;
+        self.catalog.save(hash, report, None).await?;
+        let snapshot = self
+            .sources
+            .prepare(source, hash.to_owned())
+            .await
+            .map_err(|error| {
+                if error.downcast_ref::<Reason>().is_some() {
+                    error
+                } else {
+                    anyhow::Error::from(Reason::Source)
+                }
+            })?;
+        report.stage = Stage::Parsing;
+        self.catalog.save(hash, report, None).await?;
+        let limit = agent_knowledge::document_limit()?
+            .checked_mul(4)
+            .ok_or(Reason::DocumentLimit)?;
+        let payload = tokio::task::spawn_blocking(move || Payload::prepare(snapshot, limit))
+            .await
+            .map_err(|_| Reason::Parser)?
+            .map_err(|error| {
+                if error.downcast_ref::<Reason>().is_some() {
+                    error
+                } else {
+                    anyhow::Error::from(Reason::Parser)
+                }
+            })?;
+        if !self.catalog.current(hash, job).await? {
+            return Ok(());
         }
+        report.stage = Stage::Graph;
+        report.indexes.graph.state = IndexState::Processing;
+        self.catalog.save(hash, report, None).await?;
+        let graph = self.graph.replace_graph(hash, job, &payload).await?;
+        report.indexes.graph = graph.result;
+        self.catalog.save(hash, report, None).await?;
+        if report.indexes.graph.state == IndexState::Error {
+            return Err(report.indexes.graph.reason.unwrap_or(Reason::Index).into());
+        }
+        if !self.catalog.current(hash, job).await? {
+            return Ok(());
+        }
+        report.stage = Stage::Chunks;
+        report.indexes.chunks.state = IndexState::Processing;
+        self.catalog.save(hash, report, None).await?;
+        self.chunks
+            .replace(hash, &payload)
+            .await
+            .map_err(|_| anyhow::Error::from(Reason::Index))?;
+        report.indexes.chunks.state = IndexState::Complete;
         Ok(())
+    }
+
+    pub async fn states(&self, ids: &[String]) -> Result<Vec<serde_json::Value>, Error> {
+        let mut rows = self.catalog.states(ids).await?;
+        let mut snapshots = std::collections::HashMap::new();
+        for row in &mut rows {
+            if row["diagnostics"]["stage"] == "graph"
+                && row["status"] == "processing"
+                && let (Some(hash), Some(job)) =
+                    (row["sha256"].as_str(), row["diagnostics"]["job"].as_str())
+            {
+                let key = (hash.to_owned(), job.to_owned());
+                if !snapshots.contains_key(&key) {
+                    let report = self
+                        .graph
+                        .diagnostics(hash, job, None)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|page| page.report.result);
+                    snapshots.insert(key.clone(), report);
+                }
+                if let Some(Some(report)) = snapshots.get(&key) {
+                    row["diagnostics"]["indexes"]["graph"] =
+                        serde_json::to_value(report).expect("diagnostics serialize");
+                }
+            }
+        }
+        Ok(rows)
     }
 
     pub async fn remove(self: App, id: &str) -> Result<(), Error> {

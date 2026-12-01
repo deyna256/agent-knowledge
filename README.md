@@ -38,20 +38,54 @@ curl -sS -X PUT http://localhost:8765/materials/optics/index \
 curl -sS http://localhost:8765/index/status --json '{"scope":["optics"]}'
 ```
 
-When the status is `ready`, connect an MCP client to `http://localhost:8765/mcp` with the trusted header `X-Material-IDs: ["optics"]`. Call `graph({"scope":["optics"]})` to browse entities and edges, or `chunks({"scope":["optics"],"query":"prism"})` for passages. To open a citation pass one material ID in `scope` and its returned `fragment` and `sha256`. Both tools return statuses, source references and a pagination cursor.
+When the status is `ready` or `partial`, connect an MCP client to `http://localhost:8765/mcp` with the trusted header `X-Material-IDs: ["optics"]`. Call `graph({"scope":["optics"]})` to browse entities and edges, or `chunks({"scope":["optics"],"query":"prism"})` for passages. To open a citation pass one material ID in `scope` and its returned `fragment` and `sha256`. Both tools return material statuses and diagnostics, source references and a pagination cursor. A `partial` material has a complete passage index and an incomplete graph; inspect its diagnostics before assuming full graph coverage.
 
 ## Reuse an index
 
 Send `GET /index/status/{sha256}` with the lowercase SHA-256 of the exact Markdown bytes.
 The response contains one field, for example `{"status":"ready"}`. Possible values are
-`missing`, `processing`, `ready` and `error`. The lookup reads the catalog and requires no file.
+`missing`, `processing`, `ready`, `partial` and `error`. The lookup reads the catalog and requires no file.
 A browser can compute the digest and ask its application's backend to perform the lookup.
 
 For on-demand indexing, keep the Markdown in your application until a feature needs it. Use
 the PUT above to bind a material ID and start or reuse a job. Concurrent requests for the
-same digest share the job (`202`). A ready duplicate returns `200` without reading the source.
+same digest share the job (`202`). A ready or partial duplicate returns `200` without reading the source or starting another model extraction.
 Reusing an ID for different bytes returns `409`. Remove its old binding with
 `DELETE /materials/{id}/index`. Removing the last binding releases both indexes.
+
+## Indexing diagnostics
+
+`POST /index/status` returns the selected materials with a small `diagnostics` object:
+the indexing attempt's `job`, current `stage`, safe `reason` code and separate `graph`
+and `chunks` results under `indexes`. Stages are `queued`, `source`, `parsing`, `graph`,
+`chunks`, `done` and `error`. Unknown window counts are `null`; they are not reported as
+zero. Completed diagnostics survive restarts and are shared by IDs bound to the same
+digest. A new attempt starts with fresh diagnostics.
+
+The graph summary counts total, completed, empty and skipped extraction windows. Empty
+windows are included in completed windows. At completion, `completed + skipped = total`.
+These are processing coverage counts, not a measure of factual accuracy or semantic recall.
+`ready` means the replacement completed without skipped graph windows. `partial` means
+validated graph facts were published despite skipped windows. If all windows fail, or
+the only successful windows are empty while others fail, indexing returns `error` and
+preserves the previous graph. Entirely valid empty extraction remains a successful result.
+
+To inspect skipped ranges, use `GET /index/diagnostics/{sha256}?job={job}` with the job
+from the material's diagnostics. Follow `next_cursor` without changing the digest or job.
+Each item has an inclusive zero-based `first`/`last` fragment range, a `reason` and the
+actual number of model `attempts`. The endpoint is for the trusted application, like
+status-by-hash; enforce user access before forwarding browser requests. Reports never
+include source text, model output or credentials. Detailed ranges are available after
+the graph attempt completes; the summary also exposes known progress during processing.
+
+Reason codes distinguish source access, digest verification, document limits, parser,
+model and index failures. The typed schemas are available at `/schema/openapi.json`.
+Historical rows and legacy index implementations can have unknown coverage counts.
+
+**Client migration.** Accept `partial` wherever queryable materials are selected, and
+display its coverage warning. Inspect diagnostics in both status rows and HTTP/MCP page
+`materials`; do not reduce every available result to `ready`. Update clients with a
+fixed status enumeration before enabling partial graph extraction.
 
 ## Run the supplied indexes
 
@@ -86,7 +120,9 @@ Each base URL exposes the following operations. A successful write acknowledges 
 
 | Request | Body | Response |
 |---|---|---|
-| `PUT /documents/{sha256}` | Ordered JSON array of `{text, section}` | 204 after replacing the digest's records |
+| `PUT /documents/{sha256}` on chunk index | Ordered JSON array of `{text, section}` | 204 after replacing the digest's records |
+| `PUT /documents/{sha256}` on native graph index | Same fragments; `X-Index-Job` identifies the attempt | 200 and a graph report after durable complete or partial replacement |
+| `GET /documents/{sha256}/diagnostics?job={job}` on native graph index | Optional pagination cursor | Graph report and a bounded page of skipped ranges |
 | `DELETE /documents/{sha256}` | Empty | 204, including when already absent |
 | `POST /search` on chunk index | `{hashes, query, limit, offset}` | Array of `{sha256, position, text, section}` |
 | `POST /search` on graph index | `{hashes, node, limit, offset}` | Array of `{source, target, description, sha256, first, last}` |
@@ -109,14 +145,28 @@ refer to declared entities, and each normalized name must have a consistent type
 output is valid only as `{"entities":[],"relationships":[]}`. The worker validates the
 whole response before publication, without requiring a provider-specific structured-output
 API. Each replacement request allows at most three model requests per window, including
-retries for invalid output and transient provider failures. Exhausted validation and model
-refusals return HTTP 422, which the catalog does not retry. Provider failures may still
-trigger the catalog's existing replacement retry. Failed replacements preserve the previous
-graph. These checks enforce structure and consistency, not factual truth.
+retries for invalid output and transient provider failures. Exhausted window failures can
+be skipped; model refusals are skipped after one request. Input corruption, provider
+configuration or authorization errors, storage failures and task failures stop the whole
+replacement. Useful validated facts and the final report are committed together. A failed
+replacement preserves the previous graph. These checks enforce structure and consistency,
+not factual truth.
+
+The native graph worker requires `X-Index-Job`. The API supplies its existing job token;
+repeating a committed attempt returns its stored report without more model calls. Skipped
+ranges are stored separately and paginated, so large documents do not create oversized
+status responses. Legacy external graph adapters that acknowledge an atomic complete
+replacement with HTTP 204 remain supported with unknown coverage counts.
+
+**Index protocol migration.** Upgrade the API before the native graph worker. Older APIs
+do not send the required job token. Existing catalog and graph tables are retained; new
+diagnostic tables are created at startup. Existing citations remain valid. Automatic
+rollback across the graph and passage indexes is separate work: if passage indexing
+fails after graph publication, the catalog reports `error` and hides the material.
 
 **Graph model response migration.** Models and test doubles must return the JSON format
-above; tuple responses from older versions are rejected. The private index API and
-citations are unchanged. Reindex existing documents to apply the adapted prompt.
+above; tuple responses from older versions are rejected. This model-format change
+retains the fact and citation shapes. Reindex existing documents to apply the adapted prompt.
 
 **Python adapter migration.** Custom indexes must implement async
 `replace_stream(sha256, fragments: AsyncIterable[Fragment])`. `create_chunks_app` rejects

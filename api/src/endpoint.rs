@@ -3,6 +3,7 @@ use reqwest::{Client, RequestBuilder, header};
 use std::{env, time::Duration};
 
 use crate::payload::Payload;
+use agent_knowledge::diagnostics::{DiagnosticPage, GraphReport, IndexReport, IndexState, Reason};
 
 pub struct Endpoint {
     base: String,
@@ -39,6 +40,95 @@ impl Endpoint {
 
     pub async fn replace(&self, digest: &str, payload: &Payload) -> Result<()> {
         payload.replace(&self.http, &self.document(digest)).await
+    }
+
+    pub async fn diagnostics(
+        &self,
+        digest: &str,
+        job: &str,
+        cursor: Option<&str>,
+    ) -> Result<Option<DiagnosticPage>> {
+        let mut request = self
+            .http
+            .get(format!("{}/diagnostics", self.document(digest)))
+            .query(&[("job", job)]);
+        if let Some(cursor) = cursor {
+            request = request.query(&[("cursor", cursor)]);
+        }
+        let response = request.send().await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let page: DiagnosticPage = response.error_for_status()?.json().await?;
+        anyhow::ensure!(page.job == job && page.report.valid(job), Reason::Index);
+        anyhow::ensure!(
+            page.items
+                .iter()
+                .all(|r| r.first >= 0 && r.last >= r.first && (1..=3).contains(&r.attempts)),
+            Reason::Index
+        );
+        Ok(Some(page))
+    }
+
+    pub async fn replace_graph(
+        &self,
+        digest: &str,
+        job: &str,
+        payload: &Payload,
+    ) -> Result<GraphReport> {
+        for attempt in 0..2 {
+            let terminal = match payload
+                .send(&self.http, &self.document(digest), Some(job))
+                .await
+            {
+                Ok(response) if response.status() == reqwest::StatusCode::NO_CONTENT => {
+                    // Legacy adapter acknowledged replacement without coverage telemetry.
+                    return Ok(GraphReport {
+                        job: job.into(),
+                        result: IndexReport {
+                            state: IndexState::Complete,
+                            ..IndexReport::default()
+                        },
+                    });
+                }
+                Ok(response) if response.status().is_success() => {
+                    if let Ok(report) = response.json::<GraphReport>().await
+                        && report.valid(job)
+                        && report.result.state != IndexState::Processing
+                    {
+                        return Ok(report);
+                    }
+                    None
+                }
+                Ok(response) => {
+                    let retryable = matches!(response.status().as_u16(), 502..=504);
+                    let reason = response
+                        .json::<serde_json::Value>()
+                        .await
+                        .ok()
+                        .and_then(|v| serde_json::from_value::<Reason>(v["reason"].clone()).ok())
+                        .unwrap_or(Reason::Index);
+                    (!retryable).then_some(reason)
+                }
+                Err(error) if error.downcast_ref::<std::io::Error>().is_some() => {
+                    return Err(Reason::Storage.into());
+                }
+                Err(_) => None,
+            };
+            // A lost response must not re-run an already committed extraction.
+            if let Ok(Some(page)) = self.diagnostics(digest, job, None).await
+                && page.report.result.state != IndexState::Processing
+            {
+                return Ok(page.report);
+            }
+            if let Some(reason) = terminal {
+                return Err(reason.into());
+            }
+            if attempt == 0 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        Err(Reason::Index.into())
     }
 
     pub async fn remove(&self, digest: &str) -> Result<(), reqwest::Error> {

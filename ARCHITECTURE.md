@@ -24,7 +24,7 @@ The parser runs in a separate process. It reads plain paragraphs in 64 KiB chunk
 
 For Markdown that cannot be split safely, such as HTML blocks or links defined later, the parser discards its partial output and parses the whole file through a read-only mapping. The Unix memory limit includes that mapping. If parsing fails, the job becomes `error`; neither index receives partial output.
 
-The final fragment file is limited to four times the configured source size. Allow up to five times `AK_MAX_DOCUMENT_BYTES` of disk per active catalog job for the snapshot and fragments. Both indexes receive the same file, including on a transient PUT retry. A binding becomes ready after both writes succeed.
+The final fragment file is limited to four times the configured source size. Allow up to five times `AK_MAX_DOCUMENT_BYTES` of disk per active catalog job for the snapshot and fragments. Both indexes receive the same file, including on a transient PUT retry. A binding becomes queryable after both writes succeed: `ready` for complete graph extraction or `partial` when useful graph facts were published with skipped windows.
 
 Removing the last material ID invalidates its job token and hides its data immediately. An active write finishes before cleanup.
 
@@ -32,7 +32,7 @@ Before accepting requests, the server reads unused hashes in pages of 256 and re
 
 ## Read context
 
-Both HTTP and MCP use the same search implementation. It checks the selected IDs, filters to ready hashes, queries the appropriate endpoint and attaches references to the selected materials. Each reference contains a material ID, digest and zero-based fragment position. The API rechecks material state before returning the page. The MCP tools use the input schemas from the public OpenAPI document.
+Both HTTP and MCP use the same search implementation. It checks the selected IDs, filters to ready or partial hashes, queries the appropriate endpoint and attaches references to the selected materials. Each reference contains a material ID, digest and zero-based fragment position. The API rechecks material state before returning the page. Small job diagnostics accompany the material statuses; detailed skipped ranges are paginated separately. The MCP tools use the input schemas from the public OpenAPI document.
 
 ## External index implementations
 
@@ -50,9 +50,25 @@ returns JSON entities and relationships. The worker validates the whole response
 format, entity identities and relationship endpoints before staging facts. Explicit empty
 arrays are distinct from invalid output. Each replacement request allows at most three
 model requests per window, including retries for invalid output and transient provider
-failures; correction requests contain a concise validation reason. Exhausted validation
-and refusals return HTTP 422, preventing the catalog from retrying the replacement. Provider
-failures remain eligible for the catalog's existing transient HTTP retry. A failed window
-fails the entire replacement, preserving the previous graph. Citation positions and the
-public index API are unchanged. Validation checks structure and consistency, not factual
-truth.
+failures; correction requests contain a concise validation reason. Window-local extraction
+failures are recorded and skipped without renumbering source positions. Fatal input,
+provider configuration, storage or task errors preserve the old graph. All-failed
+extraction and mixed empty/failed windows without useful facts are errors; wholly valid
+empty extraction is allowed. Validation checks structure and consistency, not factual truth.
+
+The graph worker stages facts and skipped ranges on disk. A successful replacement commits
+the facts, report and skipped ledger in one SQL transaction. This is the existing publication
+boundary extended to include diagnostics, not a transaction spanning the two index services.
+The report is tied to the catalog's job token and acts as a receipt: retrying that job can
+return the stored result after an acknowledgement is lost. Existing digest locks and one
+API owner per catalog serialize attempts; job checks prevent older results from finishing
+newer catalog attempts.
+
+The catalog persists typed stage, outcome and reason diagnostics separately from existing
+content rows. Unknown counters remain null; new attempts clear stale counters. All aliases
+share the digest's report. Ready/partial page cursors are bound to stable material state,
+not fluctuating processing counters. Diagnostic pages are bound to digest and job.
+Source text, provider response text and credentials are excluded from reports. This covers
+progress and partial-result diagnostics without an event stream or background polling
+service. Failure of the second index after graph publication still reports an unavailable
+material; coordinated cross-index rollback is outside this change.

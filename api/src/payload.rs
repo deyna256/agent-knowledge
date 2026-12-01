@@ -97,7 +97,14 @@ impl Payload {
             .stdin(source)
             .stdout(file.reopen()?)
             .status()?;
-        anyhow::ensure!(status.success(), "Markdown parser failed");
+        if !status.success() {
+            return Err(if status.code() == Some(42) {
+                agent_knowledge::diagnostics::Reason::DocumentLimit
+            } else {
+                agent_knowledge::diagnostics::Reason::Parser
+            }
+            .into());
+        }
         Ok(Self(file))
     }
 
@@ -119,33 +126,54 @@ impl Payload {
                     exceeded: false,
                 },
             );
-            match markdown::write_file(source, &mut out, mode) {
-                Ok(true) => {
+            let parsed = markdown::write_file(source, &mut out, mode).and_then(|complete| {
+                if complete {
                     out.flush()?;
-                    break;
                 }
+                Ok(complete)
+            });
+            match parsed {
+                Ok(true) => break,
                 Ok(false) => (),
                 // A later reference definition can change earlier fragment sizes.
                 Err(_) if out.get_ref().exceeded && !matches!(mode, markdown::Mode::Document) => (),
+                Err(_) if out.get_ref().exceeded => {
+                    return Err(agent_knowledge::diagnostics::Reason::DocumentLimit.into());
+                }
                 Err(e) => return Err(e),
             }
         }
         Ok(())
     }
 
+    pub async fn send(
+        &self,
+        client: &reqwest::Client,
+        url: &str,
+        job: Option<&str>,
+    ) -> Result<reqwest::Response> {
+        let reader = tokio::fs::File::from_std(self.0.reopen()?);
+        let mut request = client
+            .put(url)
+            .timeout(Duration::from_secs(3600))
+            .header("content-type", "application/json")
+            .header("content-length", self.0.as_file().metadata()?.len())
+            .body(reader);
+        if let Some(job) = job {
+            request = request.header("X-Index-Job", job);
+        }
+        Ok(request.send().await?)
+    }
+
     pub async fn replace(&self, client: &reqwest::Client, url: &str) -> Result<()> {
-        let length = self.0.as_file().metadata()?.len();
         for attempt in 0..2 {
-            let reader = tokio::fs::File::from_std(self.0.reopen()?);
-            let response = client
-                .put(url)
-                .timeout(Duration::from_secs(3600))
-                .header("content-type", "application/json")
-                .header("content-length", length)
-                .body(reader)
-                .send()
-                .await
-                .and_then(reqwest::Response::error_for_status);
+            let response = match self.send(client, url, None).await {
+                Ok(response) => response.error_for_status(),
+                Err(error) => match error.downcast::<reqwest::Error>() {
+                    Ok(error) => Err(error),
+                    Err(error) => return Err(error),
+                },
+            };
             match response {
                 Ok(response) if response.status().is_success() => return Ok(()),
                 Ok(_) => anyhow::bail!("Index did not acknowledge replacement"),
